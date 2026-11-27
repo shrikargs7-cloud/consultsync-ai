@@ -1,10 +1,16 @@
 """Tests for persistent ChromaDB + Gemini Embeddings semantic symptom-to-condition matching."""
 
+import os
 from pathlib import Path
+
+import pytest
 
 from vector_store import ClinicalVectorStore
 
+_HAS_LIVE_KEY = bool(os.environ.get("GEMINI_API_KEY")) and not os.environ.get("GEMINI_API_KEY", "").startswith("ci-dummy")
 
+
+@pytest.mark.skipif(not _HAS_LIVE_KEY, reason="Requires live GEMINI_API_KEY for Gemini Embeddings API")
 def test_semantic_symptom_matching_different_wording(tmp_path: Path):
     store = ClinicalVectorStore(persist_dir=tmp_path / "chroma_test")
     indexed = store.index_patient_session(
