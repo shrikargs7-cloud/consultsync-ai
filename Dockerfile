@@ -17,7 +17,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY config.py clinical_engine.py pipeline.py pdf_exporter.py app.py ./
+COPY config.py clinical_engine.py pipeline.py pdf_exporter.py sample_packet.py app.py ./
 COPY agents/ ./agents/
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
 
