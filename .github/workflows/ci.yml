@@ -5,8 +5,44 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    # Weekly OSV vulnerability re-scan against newly published CVEs
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
 
 jobs:
+  osv-security-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Google OSV-Scanner on Python & Node dependencies
+        id: osv_scan
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" \
+            ghcr.io/google/osv-scanner:latest \
+            scan source --recursive \
+            --format=table \
+            /src || echo "OSV vulnerabilities detected — see table above and SARIF artifact"
+          docker run --rm \
+            -v "${{ github.workspace }}:/src" \
+            ghcr.io/google/osv-scanner:latest \
+            scan source --recursive \
+            --format=sarif \
+            --output=/src/osv-results.sarif \
+            /src || true
+      - name: Upload OSV-Scanner SARIF to GitHub Security tab
+        if: always() && hashFiles('osv-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: osv-results.sarif
+          category: osv-scanner-source
+
   backend-tests:
     runs-on: ubuntu-latest
     steps:
@@ -47,3 +83,10 @@ jobs:
           sleep 4
           curl -fsS http://127.0.0.1:8080/healthz
           docker rm -f consultsync-smoke
+      - name: Scan built Cloud Run container image with Google OSV-Scanner
+        run: |
+          docker save consultsync-ai:ci -o /tmp/consultsync-ai.tar
+          docker run --rm -v /tmp:/tmp ghcr.io/google/osv-scanner:latest \
+            scan image --archive /tmp/consultsync-ai.tar \
+            --format=table || echo "Container OSV advisories logged above"
+          rm -f /tmp/consultsync-ai.tar
