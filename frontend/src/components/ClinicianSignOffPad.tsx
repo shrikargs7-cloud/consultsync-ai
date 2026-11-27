@@ -66,7 +66,53 @@ export const ClinicianSignOffPad: React.FC<Props> = ({
   const [confirmed, setConfirmed] = useState(false);
   const [signedBy, setSignedBy] = useState<string | null>(null);
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
+  const [auditSummary, setAuditSummary] = useState<{
+    signedAt: string;
+    editedFields: string[];
+    removedOrders: string[];
+  } | null>(null);
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
+  const [patientLang, setPatientLang] = useState<string>(
+    proposal.detectedLanguage && proposal.detectedLanguage !== "None provided"
+      ? proposal.detectedLanguage
+      : "Hindi"
+  );
+  const [generatingAudio, setGeneratingAudio] = useState(false);
+  const [takehomeAudio, setTakehomeAudio] = useState<{
+    language: string;
+    scriptText: string;
+    audioUrl: string | null;
+  } | null>(null);
+
+  const handleGeneratePatientVoice = async () => {
+    setGeneratingAudio(true);
+    try {
+      const approvedOrders = Object.entries(selectedOrders)
+        .filter(([, checked]) => checked)
+        .map(([label]) => label);
+      const res = await fetch("/api/agent/patient-audio", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sessionId,
+          target_language: patientLang,
+          approved_orders: approvedOrders,
+          soap_note: { subjective, objective, assessment, plan },
+        }),
+      });
+      const out = await res.json();
+      if (!res.ok) throw new Error(out.detail || "Could not generate patient voice summary");
+      setTakehomeAudio({
+        language: out.language,
+        scriptText: out.scriptText,
+        audioUrl: out.audioUrl ? `${out.audioUrl}?t=${Date.now()}` : null,
+      });
+    } catch (err: any) {
+      setFeedback({ text: err.message, isError: true });
+    } finally {
+      setGeneratingAudio(false);
+    }
+  };
 
   const handleAddCustomOrder = () => {
     const clean = customOrderInput.trim();
@@ -117,6 +163,13 @@ export const ClinicianSignOffPad: React.FC<Props> = ({
     const stampedUrl = `${out.pdfExportUrl}?t=${Date.now()}`;
     setSignedBy(out.signedBy);
     setPdfUrl(out.pdfExportUrl);
+    if (out.auditTrail) {
+      setAuditSummary({
+        signedAt: out.auditTrail.signedAt,
+        editedFields: out.auditTrail.editedSoapFields || [],
+        removedOrders: out.auditTrail.removedOrders || [],
+      });
+    }
     setFeedback({
       text: "Approved! Your clean black-and-white hospital consultation PDF is ready.",
       isError: false,
@@ -339,6 +392,69 @@ export const ClinicianSignOffPad: React.FC<Props> = ({
           </span>
         )}
       </div>
+
+      {signedBy && auditSummary && (
+        <div
+          style={{
+            marginTop: 12,
+            padding: "8px 12px",
+            borderRadius: 10,
+            background: "#f1f3f4",
+            fontSize: "0.78rem",
+            color: "#3c4043",
+          }}
+        >
+          <strong>Sign-Off Audit Trail:</strong> Signed by {signedBy} at {auditSummary.signedAt} •{" "}
+          {auditSummary.editedFields.length > 0
+            ? `Doctor edited SOAP fields: ${auditSummary.editedFields.join(", ")}`
+            : "AI draft accepted as-is"}
+          {auditSummary.removedOrders.length > 0
+            ? ` • Deselected ${auditSummary.removedOrders.length} suggested order(s)`
+            : ""}
+        </div>
+      )}
+
+      {signedBy && (
+        <div className="patient-voice-out-box">
+          <div className="patient-voice-out-head">
+            <strong>🔊 Send Spoken Take-Home Care Plan to Patient</strong>
+            <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <select
+                className="clean-select"
+                style={{ width: "auto" }}
+                value={patientLang}
+                onChange={(e) => setPatientLang(e.target.value)}
+              >
+                <option value="Hindi">Hindi</option>
+                <option value="Tamil">Tamil</option>
+                <option value="Telugu">Telugu</option>
+                <option value="Marathi">Marathi</option>
+                <option value="Bengali">Bengali</option>
+                <option value="Kannada">Kannada</option>
+                <option value="English">English</option>
+              </select>
+              <button
+                type="button"
+                className="tonal-btn"
+                disabled={generatingAudio}
+                onClick={handleGeneratePatientVoice}
+              >
+                {generatingAudio ? "Generating Audio..." : `🎙 Generate ${patientLang} Voice Summary`}
+              </button>
+            </div>
+          </div>
+          {takehomeAudio && (
+            <div style={{ marginTop: 10 }}>
+              <p style={{ margin: "0 0 8px", fontSize: "0.86rem", color: "#202124" }}>
+                “{takehomeAudio.scriptText}”
+              </p>
+              {takehomeAudio.audioUrl && (
+                <audio controls src={takehomeAudio.audioUrl} style={{ width: "100%", height: 36 }} />
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

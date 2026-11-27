@@ -1,0 +1,90 @@
+{
+  "version": "2026.1",
+  "description": "Declarative, guideline-cited clinical decision support safety rules for ConsultSync AI (strictly clinician-in-the-loop).",
+  "tier_rank": {
+    "contraindicated": 1,
+    "review_dose": 2,
+    "monitor": 3
+  },
+  "brand_to_generic": {
+    "glycomet": "metformin",
+    "glucophage": "metformin",
+    "cetapin": "metformin",
+    "obimet": "metformin",
+    "metformin": "metformin",
+    "voveran": "diclofenac",
+    "diclofenac": "diclofenac",
+    "combiflam": "ibuprofen",
+    "brufen": "ibuprofen",
+    "ibuprofen": "ibuprofen",
+    "zerodol": "aceclofenac",
+    "aceclofenac": "aceclofenac",
+    "naproxen": "naproxen",
+    "telma": "telmisartan",
+    "tazloc": "telmisartan",
+    "telmisartan": "telmisartan",
+    "ecosprin": "aspirin",
+    "aspirin": "aspirin",
+    "atorva": "atorvastatin",
+    "lipitor": "atorvastatin",
+    "atorvastatin": "atorvastatin"
+  },
+  "drug_classes": {
+    "nsaid": ["diclofenac", "ibuprofen", "aceclofenac", "naproxen", "ketorolac", "indomethacin"],
+    "raas_blocker": ["telmisartan", "losartan", "ramipril", "enalapril", "olmesartan"]
+  },
+  "renal_drug_rules": [
+    {
+      "rule_id": "METFORMIN_EGFR_LT_30",
+      "match_generic": "metformin",
+      "egfr_lt": 30.0,
+      "tier": "contraindicated",
+      "severity": "critical",
+      "guideline_source": "KDIGO 2024 CKD Guideline §4.1.2 & FDA Metformin Label",
+      "title_template": "Contraindicated: {drug_name} at eGFR {egfr} mL/min (<30)",
+      "detail_template": "Active {drug_name} ({dose}) with CKD-EPI eGFR {egfr} mL/min/1.73m²{scan_note}. Metformin is contraindicated below eGFR 30 due to lactic acidosis risk; clinician review required to discontinue and select alternative."
+    },
+    {
+      "rule_id": "METFORMIN_EGFR_30_45",
+      "match_generic": "metformin",
+      "egfr_gte": 30.0,
+      "egfr_lt": 45.0,
+      "tier": "review_dose",
+      "severity": "critical",
+      "guideline_source": "KDIGO 2024 CKD Guideline §4.1.2 & ADA 2026 §11",
+      "title_template": "Review Dose: {drug_name} at eGFR {egfr} mL/min (30–44)",
+      "detail_template": "Active {drug_name} ({dose}) with CKD-EPI eGFR {egfr} mL/min/1.73m²{scan_note}. KDIGO 2024 advises halving Metformin dose (max 1000 mg/day), avoiding new initiation, and monitoring eGFR every 3–6 months."
+    },
+    {
+      "rule_id": "METFORMIN_EGFR_45_60",
+      "match_generic": "metformin",
+      "egfr_gte": 45.0,
+      "egfr_lt": 60.0,
+      "tier": "monitor",
+      "severity": "warning",
+      "guideline_source": "KDIGO 2024 CKD Guideline §4.1.2 & ADA 2026 §11",
+      "title_template": "Monitor Renal Function: {drug_name} with eGFR {egfr} mL/min (G3a)",
+      "detail_template": "Active {drug_name} ({dose}) coincides with CKD-EPI eGFR {egfr} mL/min/1.73m²{scan_note}. Confirm repeat eGFR + spot UACR and monitor renal function before any dose escalation."
+    },
+    {
+      "rule_id": "NSAID_EGFR_LT_60",
+      "match_class": "nsaid",
+      "egfr_lt": 60.0,
+      "tier": "contraindicated",
+      "severity": "critical",
+      "guideline_source": "KDIGO 2024 CKD & AKI Nephrotoxin Avoidance Guidance",
+      "title_template": "Avoid Nephrotoxic NSAID: {drug_name} with eGFR {egfr} mL/min",
+      "detail_template": "Active NSAID {drug_name} ({dose}) carries high acute kidney injury risk at eGFR {egfr} mL/min/1.73m²{drift_note}. Review safer analgesic alternatives."
+    },
+    {
+      "rule_id": "RAAS_CREATININE_RISE_30",
+      "match_class": "raas_blocker",
+      "creatinine_pct_gte": 30.0,
+      "tier": "review_dose",
+      "severity": "warning",
+      "guideline_source": "KDIGO 2024 CKD Guideline §3.5 (RAAS Inhibitor Monitoring)",
+      "title_template": "Monitor Potassium & Creatinine: {drug_name} with {creatinine_pct:+.0f}% SCr Rise",
+      "detail_template": "Active RAAS blocker {drug_name} ({dose}) with {creatinine_pct:+.0f}% serum creatinine rise. KDIGO advises evaluating volume status, checking serum potassium, and reviewing dose if SCr rise exceeds 30%."
+    }
+  ]
+}

@@ -15,8 +15,12 @@ export const MedicalHistoryCard: React.FC<Props> = ({ history, onOpenPdfPage }) 
   const procedures = history.procedures || [];
   const medications = history.medications || [];
   const safetyAlerts = history.safety_alerts || [];
+  const needsVerification = history.needs_verification_docs || [];
   const imaging = history.imaging_reports || [];
   const consults = history.consultations || [];
+
+  const [showAllAlerts, setShowAllAlerts] = useState(false);
+  const visibleAlerts = showAllAlerts ? safetyAlerts : safetyAlerts.slice(0, 3);
 
   const hasContent =
     conditions.length > 0 ||
@@ -24,7 +28,8 @@ export const MedicalHistoryCard: React.FC<Props> = ({ history, onOpenPdfPage }) 
     medications.length > 0 ||
     imaging.length > 0 ||
     consults.length > 0 ||
-    safetyAlerts.length > 0;
+    safetyAlerts.length > 0 ||
+    needsVerification.length > 0;
 
   const defaultTab: HistoryTab =
     medications.length > 0
@@ -55,16 +60,56 @@ export const MedicalHistoryCard: React.FC<Props> = ({ history, onOpenPdfPage }) 
         </div>
       </div>
 
-      {/* Cross-Document Drug-Lab-Scan Safety Alerts */}
+      {/* Low-Legibility Quarantine Banner (Never Silently Used in Drift Math) */}
+      {needsVerification.length > 0 && (
+        <div className="safety-alerts-box">
+          {needsVerification.map((doc, idx) => (
+            <div key={idx} className="safety-alert-row warning">
+              <div className="safety-alert-top">
+                <strong>
+                  🔍 Needs Human Verification: {friendlyReportShort(doc.filename)} (Legibility{" "}
+                  {Math.round(doc.legibility_prob * 100)}%)
+                </strong>
+                <button
+                  type="button"
+                  className="page-link-pill"
+                  onClick={() => onOpenPdfPage(doc.filename, 1, "Low-legibility scan")}
+                >
+                  📄 Inspect Original
+                </button>
+              </div>
+              <p style={{ margin: "4px 0 0", fontSize: "0.82rem", color: "#3c4043" }}>{doc.reason}</p>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Tiered, Guideline-Cited Cross-Document Safety Alerts (Top 3 by default to prevent alert fatigue) */}
       {safetyAlerts.length > 0 && (
         <div className="safety-alerts-box">
-          {safetyAlerts.map((al, i) => (
+          {visibleAlerts.map((al, i) => (
             <div
               key={i}
               className={`safety-alert-row ${al.severity === "critical" ? "critical" : "warning"}`}
             >
               <div className="safety-alert-top">
-                <strong>⚠ {al.title}</strong>
+                <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                  {al.tier && (
+                    <span
+                      className={`soft-badge ${
+                        al.tier === "contraindicated"
+                          ? "badge-red"
+                          : al.tier === "review_dose"
+                            ? "badge-amber"
+                            : "badge-blue"
+                      }`}
+                      style={{ textTransform: "uppercase", fontSize: "0.68rem" }}
+                    >
+                      {al.tier.replace("_", " ")}
+                    </span>
+                  )}
+                  <strong>⚠ {al.title}</strong>
+                </div>
                 {al.source_file && (
                   <button
                     type="button"
@@ -76,8 +121,25 @@ export const MedicalHistoryCard: React.FC<Props> = ({ history, onOpenPdfPage }) 
                 )}
               </div>
               <p style={{ margin: "4px 0 0", fontSize: "0.82rem", color: "#3c4043" }}>{al.detail}</p>
+              {al.guideline_source && (
+                <div style={{ marginTop: 4, fontSize: "0.74rem", color: "#5f6368", fontWeight: 500 }}>
+                  Guideline Source: {al.guideline_source}
+                </div>
+              )}
             </div>
           ))}
+          {safetyAlerts.length > 3 && (
+            <button
+              type="button"
+              className="text-toggle-btn"
+              style={{ alignSelf: "flex-start" }}
+              onClick={() => setShowAllAlerts((prev) => !prev)}
+            >
+              {showAllAlerts
+                ? "Show top 3 priority alerts only"
+                : `Show ${safetyAlerts.length - 3} more lower-priority alert${safetyAlerts.length - 3 > 1 ? "s" : ""}`}
+            </button>
+          )}
         </div>
       )}
 

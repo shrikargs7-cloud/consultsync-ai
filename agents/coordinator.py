@@ -31,7 +31,11 @@ from ag_ui.core import (
 )
 from ag_ui.encoder import EventEncoder
 
-from clinical_engine import compile_patient_medical_history, normalize_and_analyze_observations
+from clinical_engine import (
+    compile_patient_medical_history,
+    normalize_and_analyze_observations,
+    reconcile_patient_identity,
+)
 from config import MODEL_IDS, beta_client
 from pipeline import lookup_clinical_guidelines, verify_clinical_proposal
 from pdf_exporter import build_monochrome_clinical_pdf
@@ -268,6 +272,8 @@ class AgentChartSession:
     prescriptions: list[dict[str, Any]] = field(default_factory=list)
     imaging_reports: list[dict[str, Any]] = field(default_factory=list)
     consultations: list[dict[str, Any]] = field(default_factory=list)
+    identity_alerts: list[dict[str, Any]] = field(default_factory=list)
+    needs_verification_docs: list[dict[str, Any]] = field(default_factory=list)
     extracted_pdfs_meta: list[dict[str, Any]] = field(default_factory=list)
     voice_intake: dict[str, Any] | None = None
     normalized_fhir: dict[str, Any] | None = None
@@ -446,6 +452,12 @@ class CoordinatorAgent:
                 for r in newly_extracted:
                     session.extracted_doc_cache[r["filename"]] = r
 
+            # Patient identity reconciliation: quarantine wrong-patient files before math
+            identity_res = reconcile_patient_identity(list(session.extracted_doc_cache.values()))
+            quarantined_wrong_patient = set(identity_res["quarantined_files"])
+            session.identity_alerts = identity_res["mismatch_alerts"]
+            session.needs_verification_docs = []
+
             # Rebuild structured document lists deterministically from cache
             session.raw_observations = []
             session.prescriptions = []
@@ -456,6 +468,40 @@ class CoordinatorAgent:
             for fname, r in session.extracted_doc_cache.items():
                 doc_type = r.get("doc_type", "lab_report")
                 ext = r.get("extracted") or {}
+                clf = r.get("classification") or {}
+                legible_prob = clf.get("is_legible_prob", 1.0)
+
+                # Skip wrong-patient records from primary patient's math & timeline
+                if fname in quarantined_wrong_patient:
+                    session.extracted_pdfs_meta.append(
+                        {
+                            "filename": fname,
+                            "doc_type": doc_type,
+                            "status": "quarantined_wrong_patient",
+                        }
+                    )
+                    continue
+
+                # Low-legibility hold: never silently feed low-confidence scans into drift math
+                if isinstance(legible_prob, (int, float)) and legible_prob < 0.65:
+                    session.needs_verification_docs.append(
+                        {
+                            "filename": fname,
+                            "doc_type": doc_type,
+                            "legibility_prob": round(float(legible_prob), 3),
+                            "reason": "Low scan legibility detected by Gemini Decision 1; excluded from automated drift math until clinician verifies.",
+                        }
+                    )
+                    session.extracted_pdfs_meta.append(
+                        {
+                            "filename": fname,
+                            "doc_type": doc_type,
+                            "status": "needs_human_verification",
+                            "legibility_prob": round(float(legible_prob), 3),
+                        }
+                    )
+                    continue
+
                 if ext.get("patient_name"):
                     session.patient_meta["name"] = ext["patient_name"]
                 if ext.get("patient_age"):
@@ -575,6 +621,8 @@ class CoordinatorAgent:
                 imaging_reports=session.imaging_reports,
                 consultations=session.consultations,
                 voice_intake=session.voice_intake,
+                identity_alerts=session.identity_alerts,
+                needs_verification_docs=session.needs_verification_docs,
                 patient_age=age,
                 patient_sex=sex,
                 patient_name=session.patient_meta.get("name") or "Patient",
@@ -967,12 +1015,37 @@ def commit_clinician_approval(
     except Exception:
         pass
 
+    # Build immutable AI-vs-Doctor Sign-Off Audit Trail
+    ai_soap = proposal.get("soapNote") or {}
+    edited_fields = [
+        k
+        for k in ("subjective", "objective", "assessment", "plan")
+        if (ai_soap.get(k, "") or "").strip() != (soap_note.get(k, "") or "").strip()
+    ]
+    ai_orders = [o.get("label", "") for o in (proposal.get("recommendedOrders") or []) if o.get("label")]
+    added_orders = [o for o in approved_orders if o not in ai_orders]
+    removed_orders = [o for o in ai_orders if o not in approved_orders]
+
+    audit_trail = {
+        "signedAt": signed_at,
+        "signedBy": clinician_name.strip(),
+        "clinicianRegId": clinician_reg_id.strip(),
+        "aiProposedSoap": ai_soap,
+        "clinicianFinalSoap": soap_note,
+        "editedSoapFields": edited_fields,
+        "aiProposedOrders": ai_orders,
+        "clinicianApprovedOrders": approved_orders,
+        "addedOrders": added_orders,
+        "removedOrders": removed_orders,
+    }
+
     record = {
         "status": "signed",
         "signedAt": signed_at,
         "signedBy": clinician_name.strip(),
         "hospitalName": hospital_name.strip() or "ConsultSync Outpatient Medical Center",
         "approvedOrders": approved_orders,
+        "auditTrail": audit_trail,
         "pdfExportUrl": f"/api/agent/export-pdf/{session.session_id}",
         "fhirBundle": (
             session.compiled_history["fhir_bundle"]

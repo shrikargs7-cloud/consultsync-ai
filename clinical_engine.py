@@ -6,8 +6,119 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import json
+from pathlib import Path
 from typing import Any
 import uuid
+
+_RULES_PATH = Path(__file__).resolve().parent / "clinical_rules.json"
+
+
+def load_clinical_rules() -> dict[str, Any]:
+    """Loads declarative, guideline-cited clinical safety rules from clinical_rules.json."""
+    return json.loads(_RULES_PATH.read_text(encoding="utf-8"))
+
+
+def _normalize_person_name(name: str) -> set[str]:
+    cleaned = "".join(ch if ch.isalnum() or ch.isspace() else " " for ch in (name or "").lower())
+    stop = {"mr", "mrs", "ms", "dr", "shri", "smt", "patient"}
+    return {tok for tok in cleaned.split() if len(tok) > 1 and tok not in stop}
+
+
+def reconcile_patient_identity(extracted_docs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Detects wrong-patient records inside a multi-document upload packet by comparing
+    ABHA ID, normalized name tokens, and age against majority consensus.
+    Quarantined filenames must NEVER be silently merged into longitudinal drift math.
+    """
+    candidates: list[dict[str, Any]] = []
+    for doc in extracted_docs:
+        ext = doc.get("extracted") or {}
+        fname = doc.get("filename") or ext.get("source_file") or "document"
+        name = str(ext.get("patient_name") or "").strip()
+        age = ext.get("patient_age")
+        sex = str(ext.get("patient_sex") or "").strip().upper()[:1]
+        abha = str(ext.get("abha_id") or "").strip()
+        if name or abha:
+            candidates.append(
+                {
+                    "filename": fname,
+                    "name": name,
+                    "tokens": _normalize_person_name(name),
+                    "age": int(age) if isinstance(age, (int, float)) and age > 0 else None,
+                    "sex": sex,
+                    "abha_id": abha,
+                }
+            )
+
+    if len(candidates) <= 1:
+        primary = candidates[0] if candidates else None
+        return {
+            "primary_patient": (
+                {"name": primary["name"], "age": primary["age"], "sex": primary["sex"], "abha_id": primary["abha_id"]}
+                if primary
+                else {}
+            ),
+            "quarantined_files": [],
+            "mismatch_alerts": [],
+        }
+
+    # Majority consensus anchor: pick candidate agreeing with the most other documents
+    def _matches(a: dict[str, Any], b: dict[str, Any]) -> bool:
+        if a["abha_id"] and b["abha_id"] and a["abha_id"] != b["abha_id"]:
+            return False
+        if a["tokens"] and b["tokens"] and not (a["tokens"] & b["tokens"]):
+            return False
+        if a["age"] is not None and b["age"] is not None and abs(a["age"] - b["age"]) > 3:
+            return False
+        if a["sex"] and b["sex"] and a["sex"] in ("M", "F") and b["sex"] in ("M", "F") and a["sex"] != b["sex"]:
+            return False
+        return True
+
+    best_anchor = max(candidates, key=lambda c: sum(1 for other in candidates if _matches(c, other)))
+    quarantined: list[str] = []
+    alerts: list[dict[str, Any]] = []
+
+    for c in candidates:
+        if not _matches(best_anchor, c):
+            quarantined.append(c["filename"])
+            reasons = []
+            if best_anchor["abha_id"] and c["abha_id"] and best_anchor["abha_id"] != c["abha_id"]:
+                reasons.append(f"ABHA ID {c['abha_id']} != {best_anchor['abha_id']}")
+            if best_anchor["tokens"] and c["tokens"] and not (best_anchor["tokens"] & c["tokens"]):
+                reasons.append(f"name '{c['name']}' != '{best_anchor['name']}'")
+            if best_anchor["age"] is not None and c["age"] is not None and abs(best_anchor["age"] - c["age"]) > 3:
+                reasons.append(f"age {c['age']} != {best_anchor['age']}")
+            if best_anchor["sex"] and c["sex"] and best_anchor["sex"] != c["sex"]:
+                reasons.append(f"sex {c['sex']} != {best_anchor['sex']}")
+
+            alerts.append(
+                {
+                    "rule_id": "WRONG_PATIENT_IDENTITY_MISMATCH",
+                    "alert_type": "wrong_patient_record",
+                    "tier": "contraindicated",
+                    "severity": "critical",
+                    "guideline_source": "Joint Commission National Patient Safety Goal NPSG.01.01.01",
+                    "title": f"Wrong-Patient Record Quarantined: {c['filename']}",
+                    "detail": (
+                        f"Excluded from longitudinal math because patient identity conflicts with primary chart "
+                        f"'{best_anchor['name']}': {', '.join(reasons)}. Verify before merging."
+                    ),
+                    "citations": [f"[{c['filename']} p.1]"],
+                    "source_file": c["filename"],
+                    "page_number": 1,
+                }
+            )
+
+    return {
+        "primary_patient": {
+            "name": best_anchor["name"],
+            "age": best_anchor["age"],
+            "sex": best_anchor["sex"],
+            "abha_id": best_anchor["abha_id"],
+        },
+        "quarantined_files": quarantined,
+        "mismatch_alerts": alerts,
+    }
 
 
 @dataclass
@@ -589,6 +700,8 @@ def compile_patient_medical_history(
     imaging_reports: list[dict[str, Any]] | None = None,
     consultations: list[dict[str, Any]] | None = None,
     voice_intake: dict[str, Any] | None = None,
+    identity_alerts: list[dict[str, Any]] | None = None,
+    needs_verification_docs: list[dict[str, Any]] | None = None,
     patient_age: int = 45,
     patient_sex: str = "U",
     patient_name: str = "Patient",
@@ -733,31 +846,11 @@ def compile_patient_medical_history(
         )
     compiled_consults.sort(key=lambda x: x["date"], reverse=True)
 
-    # Reconcile medications: latest entry per drug + track dose changes / multi-prescriber flags
-    brand_to_generic: dict[str, str] = {
-        "glycomet": "metformin",
-        "glucophage": "metformin",
-        "cetapin": "metformin",
-        "obimet": "metformin",
-        "metformin": "metformin",
-        "voveran": "diclofenac",
-        "diclofenac": "diclofenac",
-        "combiflam": "ibuprofen",
-        "brufen": "ibuprofen",
-        "ibuprofen": "ibuprofen",
-        "zerodol": "aceclofenac",
-        "aceclofenac": "aceclofenac",
-        "naproxen": "naproxen",
-        "telma": "telmisartan",
-        "tazloc": "telmisartan",
-        "telmisartan": "telmisartan",
-        "ecosprin": "aspirin",
-        "aspirin": "aspirin",
-        "atorva": "atorvastatin",
-        "lipitor": "atorvastatin",
-        "atorvastatin": "atorvastatin",
-    }
-    nsaid_generics = {"diclofenac", "ibuprofen", "aceclofenac", "naproxen", "ketorolac", "indomethacin"}
+    # Reconcile medications using declarative rules from clinical_rules.json
+    rules = load_clinical_rules()
+    brand_to_generic: dict[str, str] = rules.get("brand_to_generic", {})
+    drug_classes: dict[str, list[str]] = rules.get("drug_classes", {})
+    tier_rank: dict[str, int] = rules.get("tier_rank", {"contraindicated": 1, "review_dose": 2, "monitor": 3})
 
     def _canonical_generic(drug_name: str) -> str:
         low = drug_name.lower()
@@ -785,11 +878,12 @@ def compile_patient_medical_history(
             meds_by_generic.setdefault(latest["generic_class"], []).append(latest)
     reconciled_meds.sort(key=lambda x: (x["status"] != "active", x["drug_name"].lower()))
 
-    # 4b. Cross-Document Drug-Lab-Scan Safety Alerts (deterministic)
-    safety_alerts: list[dict[str, Any]] = []
+    # 4b. Tiered, Guideline-Cited Cross-Document Safety Alerts (data-driven via clinical_rules.json)
+    safety_alerts: list[dict[str, Any]] = list(identity_alerts or [])
     traj_by_key = {t["canonical_key"]: t for t in normalized_labs["trajectories"]}
     latest_egfr = traj_by_key["egfr"]["latest_value"] if "egfr" in traj_by_key else None
     creatinine_traj = traj_by_key.get("creatinine")
+    creatinine_pct = creatinine_traj["pct_change"] if creatinine_traj else 0.0
 
     # Duplicate brand/generic prescriptions across records
     for gen, items in meds_by_generic.items():
@@ -798,9 +892,12 @@ def compile_patient_medical_history(
             labels = ", ".join(f"{i['drug_name']} ({i['dosage']} {i['frequency']})" for i in items)
             safety_alerts.append(
                 {
+                    "rule_id": "DUPLICATE_THERAPEUTIC_AGENT",
                     "alert_type": "duplicate_medication",
+                    "tier": "contraindicated",
                     "severity": "critical",
-                    "title": f"Potential Duplicate {gen.title()} Prescriptions Detected",
+                    "guideline_source": "WHO Medication Safety in Polypharmacy & ISMP Duplicate Therapy",
+                    "title": f"Duplicate {gen.title()} Prescriptions Detected",
                     "detail": (
                         f"Multiple active prescriptions map to {gen.title()}: {labels}. "
                         "Reconcile across prescribers to prevent accidental double dosing."
@@ -811,50 +908,75 @@ def compile_patient_medical_history(
                 }
             )
 
-    # Drug-Organ / Lab-Scan Conflicts
     has_renal_usg = any(
         any(k in (img.get("impression", "") + " " + " ".join(img.get("key_findings", []))).lower() for k in ("renal", "kidney", "cortical"))
         for img in imaging_reports
     )
+    scan_note = " alongside renal parenchymal changes on ultrasound" if has_renal_usg else ""
+    drift_note = f" and {creatinine_pct:+.0f}% creatinine rise" if creatinine_traj else ""
 
-    if latest_egfr is not None and latest_egfr < 60.0:
-        if "metformin" in meds_by_generic:
-            met = meds_by_generic["metformin"][0]
-            scan_note = " alongside renal parenchymal changes on ultrasound" if has_renal_usg else ""
-            safety_alerts.append(
-                {
-                    "alert_type": "drug_renal_conflict",
-                    "severity": "critical" if latest_egfr < 45.0 else "warning",
-                    "title": f"Renal Dosing Review: {met['drug_name']} with eGFR {latest_egfr} mL/min",
-                    "detail": (
-                        f"Active {met['drug_name']} ({met['dosage']} {met['frequency']}) coincides with "
-                        f"CKD-EPI eGFR {latest_egfr} mL/min/1.73m²{scan_note}. KDIGO 2024 advises confirming "
-                        "repeat eGFR + UACR and reviewing Metformin dose safety (<45 halve dose; <30 hold)."
-                    ),
-                    "citations": [met["citation"], traj_by_key["egfr"]["latest_citation"]],
-                    "source_file": traj_by_key["egfr"]["latest_pdf"],
-                    "page_number": traj_by_key["egfr"]["latest_page"],
-                }
-            )
+    for rule in rules.get("renal_drug_rules", []):
+        matched_meds: list[dict[str, Any]] = []
+        if "match_generic" in rule:
+            matched_meds = meds_by_generic.get(rule["match_generic"], [])
+        elif "match_class" in rule:
+            cls_generics = set(drug_classes.get(rule["match_class"], []))
+            matched_meds = [m for g, ms in meds_by_generic.items() if g in cls_generics for m in ms]
 
-        active_nsaids = [m for g, ms in meds_by_generic.items() if g in nsaid_generics for m in ms]
-        if active_nsaids:
-            ns = active_nsaids[0]
-            safety_alerts.append(
-                {
-                    "alert_type": "nephrotoxic_drug_alert",
-                    "severity": "critical",
-                    "title": f"Nephrotoxicity Alert: NSAID ({ns['drug_name']}) with Declining eGFR ({latest_egfr})",
-                    "detail": (
-                        f"Prescribed NSAID {ns['drug_name']} ({ns['citation']}) poses acute kidney injury risk "
-                        f"given latest eGFR {latest_egfr} mL/min/1.73m²"
-                        + (f" and {creatinine_traj['pct_change']:+.0f}% creatinine rise." if creatinine_traj else ".")
-                    ),
-                    "citations": [ns["citation"], traj_by_key["egfr"]["latest_citation"]],
-                    "source_file": ns["source_file"],
-                    "page_number": ns["page_number"],
-                }
-            )
+        if not matched_meds:
+            continue
+
+        # Check eGFR thresholds if specified
+        if "egfr_lt" in rule:
+            if latest_egfr is None or not (latest_egfr < rule["egfr_lt"]):
+                continue
+        if "egfr_gte" in rule:
+            if latest_egfr is None or not (latest_egfr >= rule["egfr_gte"]):
+                continue
+        if "creatinine_pct_gte" in rule:
+            if creatinine_traj is None or not (creatinine_pct >= rule["creatinine_pct_gte"]):
+                continue
+
+        m = matched_meds[0]
+        dose_str = f"{m['dosage']} {m['frequency']}".strip()
+        alert_type = (
+            "nephrotoxic_drug_alert"
+            if rule.get("match_class") == "nsaid"
+            else "drug_renal_conflict"
+        )
+        ref_cite = (
+            traj_by_key["egfr"]["latest_citation"]
+            if "egfr" in traj_by_key
+            else (creatinine_traj["latest_citation"] if creatinine_traj else m["citation"])
+        )
+        safety_alerts.append(
+            {
+                "rule_id": rule["rule_id"],
+                "alert_type": alert_type,
+                "tier": rule["tier"],
+                "severity": rule["severity"],
+                "guideline_source": rule["guideline_source"],
+                "title": rule["title_template"].format(
+                    drug_name=m["drug_name"],
+                    egfr=latest_egfr,
+                    creatinine_pct=creatinine_pct,
+                ),
+                "detail": rule["detail_template"].format(
+                    drug_name=m["drug_name"],
+                    dose=dose_str,
+                    egfr=latest_egfr,
+                    scan_note=scan_note,
+                    drift_note=drift_note,
+                    creatinine_pct=creatinine_pct,
+                ),
+                "citations": [m["citation"], ref_cite],
+                "source_file": m["source_file"],
+                "page_number": m["page_number"],
+            }
+        )
+
+    # Alert fatigue control: rank strictly by tier (contraindicated > review_dose > monitor)
+    safety_alerts.sort(key=lambda a: (tier_rank.get(a.get("tier", "monitor"), 9), a.get("title", "")))
 
     # 5. Compile chronological imaging & scan reports
     compiled_imaging: list[dict[str, Any]] = []
@@ -961,6 +1083,8 @@ def compile_patient_medical_history(
         "procedures": procedures_list,
         "medications": reconciled_meds,
         "safety_alerts": safety_alerts,
+        "top_safety_alerts": safety_alerts[:3],
+        "needs_verification_docs": needs_verification_docs or [],
         "imaging_reports": compiled_imaging,
         "consultations": compiled_consults,
         "voice_intake": voice_intake,
@@ -969,6 +1093,7 @@ def compile_patient_medical_history(
             "conditions_count": len(condition_map),
             "active_medications_count": sum(1 for m in reconciled_meds if m["status"] != "stopped"),
             "safety_alerts_count": len(safety_alerts),
+            "needs_verification_count": len(needs_verification_docs or []),
             "imaging_reports_count": len(compiled_imaging),
             "consultations_count": len(compiled_consults),
             "lab_observations_count": normalized_labs["stats"]["total_normalized_observations"],

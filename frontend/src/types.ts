@@ -105,13 +105,23 @@ export interface VerificationBadge {
 }
 
 export interface SafetyAlert {
+  rule_id?: string;
   alert_type: string;
+  tier?: "contraindicated" | "review_dose" | "monitor";
   severity: "critical" | "warning";
+  guideline_source?: string;
   title: string;
   detail: string;
   citations: string[];
   source_file: string;
   page_number: number;
+}
+
+export interface NeedsVerificationDoc {
+  filename: string;
+  doc_type: string;
+  legibility_prob: number;
+  reason: string;
 }
 
 export interface CompiledMedicalHistory {
@@ -132,6 +142,8 @@ export interface CompiledMedicalHistory {
     citation: string;
   }[];
   safety_alerts: SafetyAlert[];
+  top_safety_alerts?: SafetyAlert[];
+  needs_verification_docs?: NeedsVerificationDoc[];
   imaging_reports: {
     date: string;
     modality: string;
