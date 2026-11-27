@@ -1,5 +1,6 @@
 # ConsultSync AI
 
+**Live Deployment (Google Cloud Run):** https://consultsync-ai-348502552067.asia-south1.run.app  
 **Multi-Document Longitudinal Clinical Intelligence Copilot — Built with Gemini 4, Decisions API, AG-UI 1.0, and Google Cloud Run**
 
 ConsultSync AI is a stateful, multi-agent clinical copilot that compiles a patient's fragmented medical history—multi-year diagnostic lab PDFs, handwritten or printed prescriptions, imaging & scan reports (USG, CT, MRI, X-Ray, ECG), past consultations, and multilingual voice notes—into a **100% source-cited 30-second Pre-Visit Clinical Brief**, **HL7 FHIR R4 longitudinal timeline**, **physician-signed consultation PDF**, and **spoken take-home patient care plan**.
