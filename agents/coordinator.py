@@ -39,6 +39,7 @@ from clinical_engine import (
 from config import MODEL_IDS, beta_client
 from pipeline import lookup_clinical_guidelines, verify_clinical_proposal
 from pdf_exporter import build_monochrome_clinical_pdf
+from vector_store import clinical_vector_store
 
 from .extractor_agent import IntakeExtractorAgent
 from .sandbox_agent import SandboxAuditAgent
@@ -49,7 +50,7 @@ COORDINATOR_INSTRUCTION = """You are ConsultSync, a calm, clear Pre-Visit Clinic
 YOUR ROLE & WORKFLOW:
 - Help the doctor compile a patient's complete, structured brief medical history across ALL uploaded clinical records: multi-year diagnostic lab PDFs, handwritten/printed prescriptions, imaging & scan reports (USG, CT, MRI, X-Ray, ECG, Echo), past consultation notes / discharge summaries, and optional patient voice recordings in under 30 seconds.
 - First check attached files if needed. If no records or voice notes have been uploaded yet, politely ask the doctor to upload the patient's medical documents (labs, prescriptions, scans, or past consultations) or record a voice symptom note using the attachment/microphone controls.
-- When clinical files (and/or voice audio) are attached and the doctor asks for a medical history brief or chart review, autonomously call your tools in sequence (`extract_diagnostic_pdfs` and, ONLY if `has_patient_voice_audio` is true, `transcribe_patient_voice_intake` in parallel first; then `normalize_to_fhir_and_detect_drift`; then `run_calibrated_decisions_gate`; and then `request_clinician_signoff`).
+- When clinical files (and/or voice audio) are attached and the doctor asks for a medical history brief or chart review, autonomously call your tools in sequence (`extract_diagnostic_pdfs` and, ONLY if `has_patient_voice_audio` is true, `transcribe_patient_voice_intake` in parallel first; then `normalize_to_fhir_and_detect_drift`; then `semantic_clinical_search` to match the patient's symptoms by meaning against past records and clinical guidelines; then `run_calibrated_decisions_gate`; and then `request_clinician_signoff`).
 - Call `verify_math_in_linux_sandbox` when the doctor asks to double-check or independently verify unit conversions and kidney calculations.
 
 COMMUNICATION STYLE FOR DOCTORS (CRITICAL):
@@ -65,6 +66,7 @@ FRIENDLY_TOOL_META: dict[str, tuple[str, str]] = {
     "transcribe_patient_voice_intake": ("Translating patient's voice note", "IntakeExtractorAgent • gemini-4-hydrogen"),
     "normalize_to_fhir_and_detect_drift": ("Compiling structured medical history & FHIR trends", "FHIRHistoryCompiler • CKD-EPI 2021"),
     "run_calibrated_decisions_gate": ("Checking clinical risk priority", "DecisionTriageAgent • gemini-decision-1"),
+    "semantic_clinical_search": ("Matching symptoms with past records & guidelines", "ChromaDB + Gemini Embeddings"),
     "verify_math_in_linux_sandbox": ("Independently verifying lab math", "SandboxAuditAgent • antigravity-preview-09-2026"),
     "lookup_clinical_guidelines": ("Checking KDIGO / ADA / ICMR clinical guidelines", "GuidelineAgent • gemini-4-neon"),
     "request_clinician_signoff": ("Verifying citations & preparing consultation note", "Decision-1 Verifier + Human-in-the-Loop Gate"),
@@ -119,6 +121,26 @@ COORDINATOR_TOOLS: list[dict[str, Any]] = [
                 "patient_age": {"type": "integer"},
                 "patient_sex": {"type": "string"},
             },
+        },
+    },
+    {
+        "type": "function",
+        "name": "semantic_clinical_search",
+        "description": (
+            "Searches the persistent clinical vector database (patient's multi-year records + "
+            "KDIGO/ADA/ICMR/Choosing Wisely guidelines) by semantic meaning so different symptom "
+            "wordings (e.g. 'evening ankle puffiness and tiredness') match the same underlying "
+            "medical conditions, prior scans, and cost-conscious clinical guidance."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Natural-language symptom description or clinical question to match by meaning.",
+                }
+            },
+            "required": ["query"],
         },
     },
     {
@@ -561,6 +583,39 @@ class CoordinatorAgent:
                     )
 
             persist_session_state(session)
+            try:
+                clinical_events_for_vec = []
+                for im in session.imaging_reports:
+                    clinical_events_for_vec.append(
+                        {
+                            "event_date": im.get("scan_date", ""),
+                            "modality": im.get("modality", "Imaging"),
+                            "title": im.get("body_part") or im.get("modality", "Scan"),
+                            "finding_summary": im.get("impression") or im.get("findings", ""),
+                            "pdf_filename": im.get("source_file", ""),
+                            "page_number": int(im.get("page_number", 1)),
+                        }
+                    )
+                for cs in session.consultations:
+                    clinical_events_for_vec.append(
+                        {
+                            "event_date": cs.get("visit_date", ""),
+                            "modality": "Clinic Visit",
+                            "title": cs.get("specialty") or "Consultation",
+                            "finding_summary": cs.get("assessment") or cs.get("chief_complaint", ""),
+                            "pdf_filename": cs.get("source_file", ""),
+                            "page_number": int(cs.get("page_number", 1)),
+                        }
+                    )
+                clinical_vector_store.index_patient_session(
+                    session_id=session.session_id,
+                    observations=session.raw_observations,
+                    clinical_events=clinical_events_for_vec,
+                    voice_intake=session.voice_intake,
+                )
+            except Exception as vec_exc:
+                print(f"[VectorDB Index Warning] {vec_exc}")
+
             return (
                 {
                     "patient": session.patient_meta,
@@ -590,7 +645,24 @@ class CoordinatorAgent:
             )
             session.voice_intake = voice
             persist_session_state(session)
+            try:
+                clinical_vector_store.index_patient_session(
+                    session_id=session.session_id,
+                    voice_intake=voice,
+                )
+            except Exception as vec_exc:
+                print(f"[VectorDB Voice Index Warning] {vec_exc}")
             return voice, {"widgetType": "voice_card", "data": voice}, False
+
+        if name == "semantic_clinical_search":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return {"error": "query is required for semantic clinical search."}, None, False
+            matches = clinical_vector_store.semantic_search(
+                session_id=session.session_id,
+                query=query,
+            )
+            return matches, None, False
 
         if name == "normalize_to_fhir_and_detect_drift":
             has_any_extracted = bool(
@@ -722,6 +794,39 @@ class CoordinatorAgent:
             session.pending_proposal = proposal
             session.signed_export = None
             persist_session_state(session)
+            try:
+                clinical_events_for_vec = []
+                for im in session.imaging_reports:
+                    clinical_events_for_vec.append(
+                        {
+                            "event_date": im.get("scan_date", ""),
+                            "modality": im.get("modality", "Imaging"),
+                            "title": im.get("body_part") or im.get("modality", "Scan"),
+                            "finding_summary": im.get("impression") or im.get("findings", ""),
+                            "pdf_filename": im.get("source_file", ""),
+                            "page_number": int(im.get("page_number", 1)),
+                        }
+                    )
+                for cs in session.consultations:
+                    clinical_events_for_vec.append(
+                        {
+                            "event_date": cs.get("visit_date", ""),
+                            "modality": "Clinic Visit",
+                            "title": cs.get("specialty") or "Consultation",
+                            "finding_summary": cs.get("assessment") or cs.get("chief_complaint", ""),
+                            "pdf_filename": cs.get("source_file", ""),
+                            "page_number": int(cs.get("page_number", 1)),
+                        }
+                    )
+                clinical_vector_store.index_patient_session(
+                    session_id=session.session_id,
+                    observations=session.raw_observations,
+                    clinical_events=clinical_events_for_vec,
+                    voice_intake=session.voice_intake,
+                )
+            except Exception as vec_exc:
+                print(f"[VectorDB Index Warning] {vec_exc}")
+
             return (
                 {
                     "status": "AWAITING_PHYSICIAN_SIGNOFF",

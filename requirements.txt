@@ -8,3 +8,4 @@ pypdf>=5.0.0
 pytest>=8.3.0
 ag-ui-protocol>=1.0.0
 websockets>=13.0
+chromadb>=0.6.0

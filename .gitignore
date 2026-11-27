@@ -11,6 +11,10 @@ __pycache__/
 
 # Node
 node_modules/
+
+# Local vector DB & uploads
+vector_db/
+uploads/
 frontend/dist/
 
 # Runtime uploads & session data
