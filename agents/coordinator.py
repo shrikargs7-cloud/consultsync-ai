@@ -31,12 +31,13 @@ from ag_ui.core import (
 )
 from ag_ui.encoder import EventEncoder
 
+from civic_governance import DEFAULT_CIVIC_CONTEXT
 from clinical_engine import (
     compile_patient_medical_history,
     normalize_and_analyze_observations,
     reconcile_patient_identity,
 )
-from config import MODEL_IDS, beta_client
+from config import MODEL_IDS, beta_client, client
 from pipeline import lookup_clinical_guidelines, verify_clinical_proposal
 from pdf_exporter import build_monochrome_clinical_pdf
 from vector_store import clinical_vector_store
@@ -286,9 +287,10 @@ class AgentChartSession:
             "age": None,
             "sex": "",
             "abha_id": "",
-            "department": "Outpatient Clinic",
+            "department": "BBMP Namma Clinic OPD",
         }
     )
+    civic_context: dict[str, Any] = field(default_factory=lambda: dict(DEFAULT_CIVIC_CONTEXT))
     extracted_doc_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
     raw_observations: list[dict[str, Any]] = field(default_factory=list)
     prescriptions: list[dict[str, Any]] = field(default_factory=list)
@@ -315,6 +317,7 @@ class AgentChartSession:
             "sessionId": self.session_id,
             "pdfBaseUrl": self.pdf_base_url,
             "patient": self.patient_meta,
+            "civicContext": self.civic_context,
             "documentsMeta": self.extracted_pdfs_meta,
             "voiceIntake": self.voice_intake,
             "decisionGate": self.decision_gate,
@@ -345,6 +348,7 @@ def persist_session_state(sess: AgentChartSession) -> None:
             "session_id": sess.session_id,
             "document_mimes": sess.document_mimes,
             "patient_meta": sess.patient_meta,
+            "civic_context": sess.civic_context,
             "extracted_doc_cache": sess.extracted_doc_cache,
             "raw_observations": sess.raw_observations,
             "prescriptions": sess.prescriptions,
@@ -375,6 +379,7 @@ def load_persisted_session(session_id: str) -> AgentChartSession | None:
         sess = AgentChartSession(session_id=session_id)
         sess.document_mimes = data.get("document_mimes") or {}
         sess.patient_meta = data.get("patient_meta") or sess.patient_meta
+        sess.civic_context = data.get("civic_context") or dict(DEFAULT_CIVIC_CONTEXT)
         sess.extracted_doc_cache = data.get("extracted_doc_cache") or {}
         sess.raw_observations = data.get("raw_observations") or []
         sess.prescriptions = data.get("prescriptions") or []
@@ -875,170 +880,185 @@ class CoordinatorAgent:
             )
         )
 
-        # Include live workspace file inventory hint on the message so the agent knows exact filenames
-        workspace_context = (
-            f"[Attached PDFs in session: {list(session.pdf_files.keys())}; "
-            f"has_patient_voice_audio: {session.audio_bytes is not None}]\n"
-            f"Doctor's request: {user_message}"
-        )
-        next_input: Any = workspace_context
         triggered_interrupt = False
         interrupt_call_id: str | None = None
+        active_model = MODEL_IDS["text_fast_lite"]
+
+        def _emit_tool_step(tool_name: str, args: dict[str, Any]):
+            nonlocal triggered_interrupt, interrupt_call_id
+            call_id = f"tc-{uuid.uuid4().hex[:8]}"
+            friendly_lbl, sub_lbl = FRIENDLY_TOOL_META.get(
+                tool_name, ("Processing clinical data", active_model)
+            )
+            yield self.encoder.encode(
+                ToolCallStartEvent(
+                    type=EventType.TOOL_CALL_START,
+                    tool_call_id=call_id,
+                    tool_call_name=tool_name,
+                    metadata={"friendlyLabel": friendly_lbl, "subagentLabel": sub_lbl},
+                )
+            )
+            yield self.encoder.encode(
+                ToolCallArgsEvent(
+                    type=EventType.TOOL_CALL_ARGS,
+                    tool_call_id=call_id,
+                    delta=json.dumps(args, ensure_ascii=False),
+                )
+            )
+            c_t0 = time.perf_counter()
+            res_d, widget_d, is_int = self._run_tool(session, tool_name, args)
+            ms = max(1, round((time.perf_counter() - c_t0) * 1000))
+            serialized_res = json.dumps(res_d, ensure_ascii=False)
+            yield self.encoder.encode(
+                ToolCallEndEvent(
+                    type=EventType.TOOL_CALL_END,
+                    tool_call_id=call_id,
+                    metadata={"latencyMs": ms, "friendlyLabel": friendly_lbl},
+                )
+            )
+            yield self.encoder.encode(
+                ToolCallResultEvent(
+                    type=EventType.TOOL_CALL_RESULT,
+                    message_id=f"toolres-{call_id}",
+                    tool_call_id=call_id,
+                    content=serialized_res,
+                    role="tool",
+                    metadata={"latencyMs": ms, "subagentLabel": sub_lbl},
+                )
+            )
+            if widget_d is not None:
+                yield self.encoder.encode(
+                    CustomEvent(type=EventType.CUSTOM, name="ui_widget", value=widget_d)
+                )
+            if is_int:
+                triggered_interrupt = True
+                interrupt_call_id = call_id
+            yield self.encoder.encode(
+                StateSnapshotEvent(type=EventType.STATE_SNAPSHOT, snapshot=session.snapshot_dict())
+            )
+
+        def _emit_assistant_text(text: str):
+            clean = (text or "").strip()
+            if not clean:
+                return
+            msg_id = f"msg-{uuid.uuid4().hex[:10]}"
+            yield self.encoder.encode(
+                TextMessageStartEvent(type=EventType.TEXT_MESSAGE_START, message_id=msg_id, role="assistant")
+            )
+            yield self.encoder.encode(
+                TextMessageContentEvent(type=EventType.TEXT_MESSAGE_CONTENT, message_id=msg_id, delta=clean)
+            )
+            yield self.encoder.encode(
+                TextMessageEndEvent(type=EventType.TEXT_MESSAGE_END, message_id=msg_id)
+            )
 
         try:
-            for round_idx in range(1, 9):
-                active_model = MODEL_IDS[session.preferred_model_key]
-                think_lvl = "medium" if session.preferred_model_key == "frontier_deep" else "low"
-                kwargs: dict[str, Any] = {
-                    "model": active_model,
-                    "input": next_input,
-                    "tools": COORDINATOR_TOOLS,
-                    "generation_config": {
-                        "thinking_level": think_lvl,
-                        "thinking_summaries": "auto",
-                    },
-                }
-                if session.last_interaction_id:
-                    kwargs["previous_interaction_id"] = session.last_interaction_id
-                else:
-                    kwargs["system_instruction"] = COORDINATOR_INSTRUCTION
+            from google.genai import types as genai_types
 
-                interaction = beta_client.interactions.create(**kwargs)
-                session.last_interaction_id = interaction.id
-
-                function_calls = []
-                for step in interaction.steps or []:
-                    if step.type == "thought" and getattr(step, "summary", None):
-                        thought_txt = "\n".join(
-                            p.text for p in step.summary if getattr(p, "text", None)
-                        ).strip()
-                        if thought_txt:
-                            yield self.encoder.encode(
-                                ReasoningMessageChunkEvent(
-                                    type=EventType.REASONING_MESSAGE_CHUNK,
-                                    message_id=f"reason-{run_id}-{round_idx}",
-                                    delta=thought_txt,
-                                    metadata={"model": active_model, "round": round_idx},
-                                )
-                            )
-                    elif step.type == "function_call":
-                        function_calls.append(step)
-
-                if interaction.status != "requires_action" or not function_calls:
-                    final_text = (interaction.output_text or "").strip()
-                    if final_text:
-                        msg_id = f"msg-{uuid.uuid4().hex[:10]}"
-                        yield self.encoder.encode(
-                            TextMessageStartEvent(
-                                type=EventType.TEXT_MESSAGE_START,
-                                message_id=msg_id,
-                                role="assistant",
-                            )
-                        )
-                        yield self.encoder.encode(
-                            TextMessageContentEvent(
-                                type=EventType.TEXT_MESSAGE_CONTENT,
-                                message_id=msg_id,
-                                delta=final_text,
-                            )
-                        )
-                        yield self.encoder.encode(
-                            TextMessageEndEvent(
-                                type=EventType.TEXT_MESSAGE_END,
-                                message_id=msg_id,
-                            )
-                        )
-                    break
-
-                for fc in function_calls:
-                    friendly_lbl, sub_lbl = FRIENDLY_TOOL_META.get(
-                        fc.name, ("Processing clinical data", active_model)
-                    )
-                    yield self.encoder.encode(
-                        ToolCallStartEvent(
-                            type=EventType.TOOL_CALL_START,
-                            tool_call_id=fc.id,
-                            tool_call_name=fc.name,
-                            metadata={
-                                "friendlyLabel": friendly_lbl,
-                                "subagentLabel": sub_lbl,
-                            },
-                        )
-                    )
-                    yield self.encoder.encode(
-                        ToolCallArgsEvent(
-                            type=EventType.TOOL_CALL_ARGS,
-                            tool_call_id=fc.id,
-                            delta=json.dumps(dict(fc.arguments or {}), ensure_ascii=False),
-                        )
-                    )
-
-                def _exec(fc_step):
-                    c_t0 = time.perf_counter()
-                    res_d, widget_d, is_int = self._run_tool(
-                        session, fc_step.name, dict(fc_step.arguments or {})
-                    )
-                    ms = max(1, round((time.perf_counter() - c_t0) * 1000))
-                    return fc_step, res_d, widget_d, is_int, ms
-
-                with ThreadPoolExecutor(max_workers=min(len(function_calls), 4)) as pool:
-                    done_calls = list(pool.map(_exec, function_calls))
-
-                tool_results_for_gemini: list[dict[str, Any]] = []
-                for fc_step, res_d, widget_d, is_int, ms in done_calls:
-                    friendly_lbl, sub_lbl = FRIENDLY_TOOL_META.get(
-                        fc_step.name, ("Completed check", active_model)
-                    )
-                    serialized_res = json.dumps(res_d, ensure_ascii=False)
-
-                    yield self.encoder.encode(
-                        ToolCallEndEvent(
-                            type=EventType.TOOL_CALL_END,
-                            tool_call_id=fc_step.id,
-                            metadata={"latencyMs": ms, "friendlyLabel": friendly_lbl},
-                        )
-                    )
-                    yield self.encoder.encode(
-                        ToolCallResultEvent(
-                            type=EventType.TOOL_CALL_RESULT,
-                            message_id=f"toolres-{fc_step.id}",
-                            tool_call_id=fc_step.id,
-                            content=serialized_res,
-                            role="tool",
-                            metadata={"latencyMs": ms, "subagentLabel": sub_lbl},
-                        )
-                    )
-
-                    if widget_d is not None:
-                        yield self.encoder.encode(
-                            CustomEvent(
-                                type=EventType.CUSTOM,
-                                name="ui_widget",
-                                value=widget_d,
-                            )
-                        )
-
-                    if is_int:
-                        triggered_interrupt = True
-                        interrupt_call_id = fc_step.id
-
-                    tool_results_for_gemini.append(
-                        {
-                            "type": "function_result",
-                            "call_id": fc_step.id,
-                            "name": fc_step.name,
-                            "result": serialized_res,
-                        }
-                    )
-
-                yield self.encoder.encode(
-                    StateSnapshotEvent(
-                        type=EventType.STATE_SNAPSHOT,
-                        snapshot=session.snapshot_dict(),
-                    )
+            has_files = bool(session.pdf_files)
+            has_audio = session.audio_bytes is not None
+            msg_lower = user_message.lower()
+            wants_full_brief = (
+                (has_files or has_audio)
+                and (
+                    session.pending_proposal is None
+                    or any(k in msg_lower for k in ("brief", "summary", "review", "compile", "soap", "draft"))
                 )
+            )
 
-                next_input = tool_results_for_gemini
+            if not has_files and not has_audio:
+                yield from _emit_assistant_text(
+                    "Please upload the citizen's diagnostic lab PDFs, prescriptions, or scan reports "
+                    "(or click **Try Sample Multi-Record Patient**) so I can compile a 30-second source-cited clinical brief."
+                )
+            elif wants_full_brief:
+                # 1. Parallel Extraction + Voice Intake
+                if has_files:
+                    yield from _emit_tool_step("extract_diagnostic_pdfs", {})
+                if has_audio and session.voice_intake is None:
+                    yield from _emit_tool_step("transcribe_patient_voice_intake", {})
+
+                # 2. Deterministic FHIR Normalization, CKD-EPI 2021 & Cross-Record Safety Rules
+                yield from _emit_tool_step("normalize_to_fhir_and_detect_drift", {})
+
+                # 3. Semantic Vector Search (ChromaDB + Gemini Embeddings)
+                symptoms_q = (
+                    (session.voice_intake or {}).get("english_clinical_summary")
+                    or "chronic diabetes kidney creatinine HbA1c duplicate medication safety"
+                )
+                yield from _emit_tool_step("semantic_clinical_search", {"query": symptoms_q})
+
+                # 4. Calibrated Decisions API Triage Gate
+                yield from _emit_tool_step("run_calibrated_decisions_gate", {})
+
+                # 5. Fast Structured Clinical Synthesis & SOAP Proposal via Gemini 3.5 Flash-Lite
+                signoff_schema = next(
+                    t["parameters"] for t in COORDINATOR_TOOLS if t["name"] == "request_clinician_signoff"
+                )
+                synth_context = {
+                    "patient": session.patient_meta,
+                    "civic_facility": session.civic_context,
+                    "documents": list(session.pdf_files.keys()),
+                    "voice_intake": session.voice_intake,
+                    "trajectories": (session.normalized_fhir or {}).get("trajectories", []),
+                    "safety_alerts": (session.compiled_history or {}).get("safety_alerts", []),
+                    "medications": (session.compiled_history or {}).get("medications", []),
+                    "imaging_reports": (session.compiled_history or {}).get("imaging_reports", []),
+                    "conditions": (session.compiled_history or {}).get("conditions", []),
+                    "decision_gate": session.decision_gate,
+                }
+                synth_resp = client.models.generate_content(
+                    model=active_model,
+                    contents=(
+                        "You are ConsultSync Bengaluru, a calm, strictly non-diagnostic Pre-Visit Clinical Assistant.\n"
+                        "Based ONLY on the verified clinical data below, produce the structured JSON proposal for the attending doctor.\n"
+                        "RULES:\n"
+                        "- Cite exact filenames and 1-based page numbers from the input data.\n"
+                        "- Highlight any duplicate brand/generic medications (e.g. Metformin + Glycomet), nephrotoxic NSAIDs (Diclofenac), and rising Creatinine / HbA1c drifts.\n"
+                        "- Never diagnose definitively; frame recommendations as suggestions for the attending physician.\n\n"
+                        f"CLINICAL_DATA:\n{json.dumps(synth_context, ensure_ascii=False)[:14000]}"
+                    ),
+                    config=genai_types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_json_schema=signoff_schema,
+                    ),
+                )
+                proposal_args = json.loads(synth_resp.text or "{}")
+                yield from _emit_tool_step("request_clinician_signoff", proposal_args)
+
+                # 6. Concise doctor-facing 30-second summary with clickable [filename p.X] citations
+                brief_lines = [f"**{proposal_args.get('headline', '30-Second Pre-Visit Clinical Brief')}**", ""]
+                if proposal_args.get("final_verdict"):
+                    brief_lines.append(proposal_args["final_verdict"])
+                    brief_lines.append("")
+                for ev in (proposal_args.get("chronological_history") or [])[:5]:
+                    fn = ev.get("pdf_filename", "")
+                    pg = ev.get("page_number", 1)
+                    cite = f" [{fn} p.{pg}]" if fn else ""
+                    brief_lines.append(f"- **{ev.get('date', '')} ({ev.get('category', 'Record')}):** {ev.get('event', '')}{cite}")
+                brief_lines.append("")
+                brief_lines.append("Please review the safety alerts, edit orders/SOAP below, and sign off to generate the **QR Referral Passport PDF** and **Spoken Kannada Care Plan**.")
+                yield from _emit_assistant_text("\n".join(brief_lines))
+            else:
+                # Follow-up question on the compiled patient chart
+                if any(k in msg_lower for k in ("double-check", "verify", "math", "sandbox", "calculation")):
+                    yield from _emit_tool_step("verify_math_in_linux_sandbox", {})
+                qa_ctx = {
+                    "patient": session.patient_meta,
+                    "trajectories": (session.normalized_fhir or {}).get("trajectories", []),
+                    "safety_alerts": (session.compiled_history or {}).get("safety_alerts", []),
+                    "medications": (session.compiled_history or {}).get("medications", []),
+                    "imaging_reports": (session.compiled_history or {}).get("imaging_reports", []),
+                }
+                qa_resp = client.models.generate_content(
+                    model=active_model,
+                    contents=(
+                        f"{COORDINATOR_INSTRUCTION}\n\n"
+                        f"PATIENT_CHART:\n{json.dumps(qa_ctx, ensure_ascii=False)[:10000]}\n\n"
+                        f"DOCTOR_QUESTION: {user_message}"
+                    ),
+                )
+                yield from _emit_assistant_text(qa_resp.text or "I have reviewed the uploaded chart.")
 
             elapsed_ms = round((time.perf_counter() - t0) * 1000)
             finish_kwargs: dict[str, Any] = {
@@ -1111,6 +1131,8 @@ def commit_clinician_approval(
         possible_suggestions=proposal.get("possibleSuggestions") or [],
         approved_orders=approved_orders,
         soap_note=soap_note,
+        civic_context=session.civic_context,
+        session_id=session.session_id,
     )
     session.signed_pdf_bytes = pdf_bytes
     try:

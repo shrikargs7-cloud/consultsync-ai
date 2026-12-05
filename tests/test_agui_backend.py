@@ -131,12 +131,11 @@ def test_clean_session_upload_and_approval_gate():
     assert hist.json()["sessionId"] == sid
     assert hist.json()["signedExport"]["signedBy"] == "Dr. K. Rao"
 
-    # Sample patient packet download (.zip) & 1-click load into session
-    z = tc.get("/api/sample-packet.zip")
-    assert z.status_code == 200
-    assert z.headers["content-type"] == "application/zip"
-    assert len(z.content) > 500
+    # Reception queue & Patient QR join SVG (100% real-data mode, zero sample endpoints)
+    q = tc.get("/api/reception/queue")
+    assert q.status_code == 200
+    assert any(item["sessionId"] == sid for item in q.json()["queue"])
 
-    loaded = tc.post("/api/agent/load-sample-packet")
-    assert loaded.status_code == 200
-    assert len(loaded.json()["pdfs"]) == 4
+    qr_svg = tc.get(f"/api/civic/session-qr/{sid}?lang=Kannada")
+    assert qr_svg.status_code == 200
+    assert "<svg" in qr_svg.text

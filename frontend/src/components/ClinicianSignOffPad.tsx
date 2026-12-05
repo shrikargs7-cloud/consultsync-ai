@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ApprovalProposal } from "../types";
+import { ApprovalProposal, CivicContext } from "../types";
 
 interface Props {
   sessionId: string;
   proposal: ApprovalProposal;
+  civicContext?: CivicContext | null;
   onOpenPdfPage: (filename: string, page: number, context: string) => void;
   onApproved: (pdfExportUrl: string, signedBy: string) => void;
 }
@@ -42,6 +43,7 @@ const AutoGrowTextarea: React.FC<{
 export const ClinicianSignOffPad: React.FC<Props> = ({
   sessionId,
   proposal,
+  civicContext,
   onOpenPdfPage,
   onApproved,
 }) => {
@@ -60,7 +62,14 @@ export const ClinicianSignOffPad: React.FC<Props> = ({
   const [objective, setObjective] = useState(proposal.soapNote.objective || "");
   const [assessment, setAssessment] = useState(proposal.soapNote.assessment || "");
   const [plan, setPlan] = useState(proposal.soapNote.plan || "");
-  const [hospitalName, setHospitalName] = useState("ConsultSync Outpatient Medical Center");
+  const [hospitalName, setHospitalName] = useState(
+    civicContext?.facility_name || "BBMP Namma Clinic — Rajarajeshwari Nagar"
+  );
+  useEffect(() => {
+    if (civicContext?.facility_name) {
+      setHospitalName(civicContext.facility_name);
+    }
+  }, [civicContext?.facility_name]);
   const [doctorName, setDoctorName] = useState("");
   const [doctorReg, setDoctorReg] = useState("");
   const [confirmed, setConfirmed] = useState(false);
@@ -75,7 +84,7 @@ export const ClinicianSignOffPad: React.FC<Props> = ({
   const [patientLang, setPatientLang] = useState<string>(
     proposal.detectedLanguage && proposal.detectedLanguage !== "None provided"
       ? proposal.detectedLanguage
-      : "Hindi"
+      : "Kannada"
   );
   const [generatingAudio, setGeneratingAudio] = useState(false);
   const [takehomeAudio, setTakehomeAudio] = useState<{

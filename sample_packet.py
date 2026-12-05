@@ -51,8 +51,8 @@ def build_sample_patient_files() -> dict[str, bytes]:
     a multi-drug Prescription (triggering duplicate & renal alerts), and a USG Abdomen Scan.
     """
     lab_2025 = _build_pdf(
-        "MetroLab Diagnostics — Comprehensive Metabolic & Glycemic Panel",
-        "Patient: R. Sharma | Age/Sex: 58M | ABHA ID: 91-4821-7734-1092 | Report Date: 2025-05-14",
+        "Namma Diagnostics, Jayanagar (Bengaluru) — Comprehensive Metabolic Panel",
+        "Patient: R. Kulkarni | Age/Sex: 58M | ABHA ID: 91-4821-7734-1092 | Ward 160 (RR Nagar) | Date: 2025-05-14",
         [
             "## Glycemic Profile",
             "HbA1c (HPLC, NGSP): 5.6 %    (Reference: <5.7%)",
@@ -61,13 +61,13 @@ def build_sample_patient_files() -> dict[str, bytes]:
             "Serum Creatinine (SI): 79.6 umol/L    (Reference: 62 - 106 umol/L)",
             "Serum Ferritin: 92 ug/L    (Reference: 30 - 300 ug/L)",
             "Hemoglobin (SI): 138 g/L    (Reference: 130 - 170 g/L)",
-            "Lab Note: Baseline preventive screening. Values within or near borderline limits.",
+            "Lab Note: Baseline preventive screening in Bengaluru. Values within or near borderline limits.",
         ],
     )
 
     lab_2026 = _build_pdf(
-        "Apex Diagnostics — 18-Month Follow-Up Biochemistry Report",
-        "Patient: R. Sharma | Age/Sex: 58M | ABHA ID: 91-4821-7734-1092 | Report Date: 2026-10-24",
+        "BBMP Namma Clinic Lab — Rajarajeshwari Nagar (Ward 160, Bengaluru)",
+        "Patient: R. Kulkarni | Age/Sex: 58M | ABHA ID: 91-4821-7734-1092 | Referral: Victoria Hospital | Date: 2026-10-24",
         [
             "## Glycemic Profile",
             "HbA1c (IFCC): 52 mmol/mol    [Equivalent NGSP: 6.9 %]    (Reference: <5.7%)",
@@ -82,25 +82,25 @@ def build_sample_patient_files() -> dict[str, bytes]:
     )
 
     prescription = _build_pdf(
-        "City Internal Medicine & Ortho Clinic — Outpatient Prescription",
-        "Patient: R. Sharma (58M) | Prescriber: Dr. A. Mehta, MD | Date: 2026-10-18",
+        "Mysore Road Internal Medicine & Ortho Clinic, Bengaluru — Outpatient Rx",
+        "Patient: R. Kulkarni (58M, RR Nagar) | Prescriber: Dr. A. Rao, MD (KMC-48291) | Date: 2026-10-18",
         [
             "## Clinical Diagnoses & Allergies",
             "Diagnoses: Type 2 Diabetes Mellitus, Essential Hypertension, Knee Osteoarthritis",
             "Known Drug Allergies: Penicillin (rash)",
             "## Prescribed Medications",
             "1. Metformin 500mg — Twice Daily (BD) after meals — Continuous (Status: Active)",
-            "2. Glycomet 500mg — Once Daily (OD) after breakfast (from outside clinic Rx) — Status: Active",
+            "2. Glycomet 500mg — Once Daily (OD) after breakfast (from outside private clinic Rx) — Status: Active",
             "3. Telmisartan 40mg — Once Daily (OD) morning — Status: Active",
             "4. Diclofenac 50mg (Voveran) — Twice Daily PRN for knee pain — Status: Active",
             "## Follow-Up",
-            "Review in OPD with repeat renal and HbA1c reports.",
+            "Review at BBMP Namma Clinic / Victoria Hospital OPD with repeat renal and HbA1c reports.",
         ],
     )
 
     usg_scan = _build_pdf(
-        "RadCare Imaging Center — Ultrasound (USG) Whole Abdomen & Pelvis",
-        "Patient: R. Sharma (58M) | Modality: USG Abdomen | Scan Date: 2026-10-22",
+        "RR Nagar Imaging & Diagnostics, Bengaluru — Ultrasound (USG) Whole Abdomen",
+        "Patient: R. Kulkarni (58M) | Modality: USG Abdomen | Scan Date: 2026-10-22",
         [
             "## Findings",
             "Liver: Normal size with mildly increased parenchymal echogenicity (Grade I fatty infiltration).",
@@ -114,10 +114,10 @@ def build_sample_patient_files() -> dict[str, bytes]:
     )
 
     return {
-        "01_May2025_MetroLab_Labs.pdf": lab_2025,
-        "02_Oct2026_ApexDiagnostics_Labs.pdf": lab_2026,
-        "03_Oct2026_Outpatient_Prescription.pdf": prescription,
-        "04_Oct2026_USG_Abdomen_Scan.pdf": usg_scan,
+        "01_May2025_NammaDiagnostics_BLR_Labs.pdf": lab_2025,
+        "02_Oct2026_BBMP_NammaClinic_RRNagar_Labs.pdf": lab_2026,
+        "03_Oct2026_MysoreRoad_Outpatient_Rx.pdf": prescription,
+        "04_Oct2026_RRNagar_USG_Abdomen_Scan.pdf": usg_scan,
     }
 
 

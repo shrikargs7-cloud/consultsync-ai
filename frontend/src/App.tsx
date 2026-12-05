@@ -1,13 +1,44 @@
 import React, { useEffect, useRef, useState } from "react";
-import { FileText, Mic, Plus, Send, Settings, Sparkles, UploadCloud } from "lucide-react";
-import { AgentTurn, InlineWidget, PatientMeta, PdfFileMeta } from "./types";
+import { Building2, ClipboardList, FileText, Headphones, Mic, Plus, Send, Settings, Sparkles, UploadCloud } from "lucide-react";
+import { AgentTurn, CivicContext, InlineWidget, PatientMeta, PdfFileMeta } from "./types";
 import { friendlyReportName, friendlyReportShort } from "./utils";
 import { BiomarkerTrendsCard } from "./components/BiomarkerTrendsCard";
+import { CivicGovernanceDashboard } from "./components/CivicGovernanceDashboard";
 import { ClinicianSignOffPad } from "./components/ClinicianSignOffPad";
+import { LiveTranslationPanel } from "./components/LiveTranslationPanel";
 import { MedicalHistoryCard } from "./components/MedicalHistoryCard";
 import { DrawerTab, SourceReportDrawer } from "./components/SourceReportDrawer";
 
+interface ReceptionQueueItem {
+  sessionId: string;
+  patientName: string;
+  age?: number | null;
+  sex?: string;
+  facilityName: string;
+  wardNumber: string;
+  docCount: number;
+  hasAudio: boolean;
+  status: string;
+  safetyAlertsCount: number;
+}
+
 export const App: React.FC = () => {
+  // Dedicated full-screen Patient Headset Mobile Mode when opened via QR code (?mode=patient&session=...)
+  const urlParams = new URLSearchParams(window.location.search);
+  const urlMode = urlParams.get("mode");
+  const urlSession = urlParams.get("session") || "";
+  const urlLang = urlParams.get("lang") || "Kannada";
+
+  if (urlMode === "patient" && urlSession) {
+    return (
+      <LiveTranslationPanel
+        sessionId={urlSession}
+        role="patient"
+        initialLanguage={urlLang}
+      />
+    );
+  }
+
   const [sessionId, setSessionId] = useState("");
   const [pdfBaseUrl, setPdfBaseUrl] = useState("");
   const [patient, setPatient] = useState<PatientMeta>({
@@ -19,6 +50,12 @@ export const App: React.FC = () => {
   const [pdfs, setPdfs] = useState<PdfFileMeta[]>([]);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [modelChoice, setModelChoice] = useState<"neon" | "carbon">("neon");
+  const [activeView, setActiveView] = useState<"reception" | "opd" | "governance">("reception");
+  const [facilities, setFacilities] = useState<CivicContext[]>([]);
+  const [civicContext, setCivicContext] = useState<CivicContext | null>(null);
+  const [patientLang, setPatientLang] = useState<string>("Kannada");
+  const [receptionQueue, setReceptionQueue] = useState<ReceptionQueueItem[]>([]);
+  const [showDoctorTranslator, setShowDoctorTranslator] = useState<boolean>(true);
 
   const [turns, setTurns] = useState<AgentTurn[]>([]);
   const [inputText, setInputText] = useState("");
@@ -39,17 +76,40 @@ export const App: React.FC = () => {
   const [signedPdfUrl, setSignedPdfUrl] = useState<string | null>(null);
   const [signedBy, setSignedBy] = useState<string | null>(null);
 
-  // Add-reports modal & WebSocket live mic
+  // Add-reports modal & WebSocket live mic + live translation state
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [recording, setRecording] = useState(false);
   const [micSeconds, setMicSeconds] = useState(0);
+  const [translatingVoice, setTranslatingVoice] = useState(false);
+  const [liveVoiceIntake, setLiveVoiceIntake] = useState<{
+    detected_language?: string;
+    native_transcript?: string;
+    english_clinical_summary?: string;
+    reported_symptoms?: string[];
+  } | null>(null);
 
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const micIntervalRef = useRef<number | null>(null);
 
+  const fetchReceptionQueue = () => {
+    fetch("/api/reception/queue")
+      .then((r) => r.json())
+      .then((d) => {
+        if (Array.isArray(d.queue)) setReceptionQueue(d.queue);
+      })
+      .catch(() => {});
+  };
+
   useEffect(() => {
     startNewConsultation();
+    fetchReceptionQueue();
+    fetch("/api/civic/facilities")
+      .then((r) => r.json())
+      .then((d) => {
+        if (Array.isArray(d.facilities)) setFacilities(d.facilities);
+      })
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -65,6 +125,7 @@ export const App: React.FC = () => {
     setTurns([]);
     setStagedPdfs([]);
     setStagedAudio(null);
+    setLiveVoiceIntake(null);
     setSignedPdfUrl(null);
     setSignedBy(null);
     setFhirBundle(null);
@@ -76,7 +137,25 @@ export const App: React.FC = () => {
     setPdfBaseUrl(ws.pdfBaseUrl);
     setPdfs(ws.pdfs || []);
     if (ws.patient) setPatient(ws.patient);
+    if (ws.civicContext) setCivicContext(ws.civicContext);
     setAudioUrl(ws.hasAudio ? `${ws.audioUrl}?t=${Date.now()}` : null);
+  };
+
+  const handleSelectFacility = async (facilityId: string) => {
+    if (!sessionId) return;
+    try {
+      const res = await fetch("/api/civic/context", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId, facility_id: facilityId }),
+      });
+      if (res.ok) {
+        const ws = await res.json();
+        applyWorkspace(ws);
+      }
+    } catch {
+      // ignore transient network errors
+    }
   };
 
   const openPdfPage = (filename: string, page: number, _ctx?: string) => {
@@ -122,6 +201,8 @@ export const App: React.FC = () => {
         "Compile a structured 30-second brief medical history from all uploaded clinical documents (labs, prescriptions, imaging scans, past consults) and any patient voice note, check cross-document drug/renal safety alerts and long-term trends, and draft follow-up orders and a SOAP note for my review.",
         activeSid
       );
+      setActiveView("opd");
+      fetchReceptionQueue();
     } catch (err: any) {
       alert(err.message);
     } finally {
@@ -129,24 +210,47 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleLoadSamplePacket = async () => {
-    setUploading(true);
+  const openQueuedSessionInDoctor = async (targetSid: string) => {
     try {
-      const res = await fetch(
-        `/api/agent/load-sample-packet?session_id=${encodeURIComponent(sessionId)}`,
-        { method: "POST" }
-      );
+      const res = await fetch(`/api/agent/session/${encodeURIComponent(targetSid)}`);
+      if (!res.ok) return;
       const ws = await res.json();
-      if (!res.ok) throw new Error(ws.detail || "Failed to load sample packet");
       applyWorkspace(ws);
-      await sendMessage(
-        "Compile a structured 30-second brief medical history from all uploaded clinical records (labs, prescription, and USG scan), highlight any cross-document medication or renal safety alerts and longitudinal biomarker trends, and draft follow-up orders and a SOAP note for my review.",
-        ws.sessionId
-      );
-    } catch (err: any) {
-      alert(err.message);
-    } finally {
-      setUploading(false);
+      setActiveView("opd");
+      if (ws.snapshot?.pendingProposal) {
+        setTurns([
+          {
+            runId: `restored-${Date.now()}`,
+            userPrompt: "Loaded patient chart from Reception Desk.",
+            statusText: "Ready for Doctor's Sign-Off",
+            steps: [],
+            reasoningChunks: [],
+            widgets: [
+              ...(ws.snapshot.trajectories?.length || ws.snapshot.medicalHistory
+                ? [
+                    {
+                      widgetType: "trajectory_card" as const,
+                      data: {
+                        trajectories: ws.snapshot.trajectories || [],
+                        medicalHistory: ws.snapshot.medicalHistory || null,
+                      },
+                    },
+                  ]
+                : []),
+              { widgetType: "approval_gate_card" as const, data: ws.snapshot.pendingProposal },
+            ],
+            assistantText: ws.snapshot.pendingProposal.finalVerdict || "",
+            interruptedForSignoff: true,
+          },
+        ]);
+      } else if (ws.pdfs?.length > 0) {
+        await sendMessage(
+          "Compile a structured 30-second brief medical history from all uploaded clinical documents, highlight safety alerts and trends, and draft follow-up orders and a SOAP note.",
+          targetSid
+        );
+      }
+    } catch {
+      // ignore
     }
   };
 
@@ -314,20 +418,30 @@ export const App: React.FC = () => {
     }
 
     try {
+      setLiveVoiceIntake(null);
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(`${proto}//${window.location.host}/ws/voice-intake/${sessionId}`);
 
       ws.onmessage = (e) => {
         const msg = JSON.parse(e.data);
-        if (msg.status === "completed") {
+        if (msg.status === "transcribing") {
+          setTranslatingVoice(true);
+        } else if (msg.status === "completed") {
           ws.close();
+          setTranslatingVoice(false);
           setAudioUrl(`/api/audio/${sessionId}?t=${Date.now()}`);
+          if (msg.voiceIntake) {
+            setLiveVoiceIntake(msg.voiceIntake);
+          }
           if (pdfs.length > 0 || turns.length > 0) {
             sendMessage(
               "I just recorded a live patient symptom voice note. Please translate it, correlate with any uploaded lab PDFs, and update the pre-visit summary."
             );
           }
+        } else if (msg.status === "error") {
+          ws.close();
+          setTranslatingVoice(false);
         }
       };
 
@@ -409,11 +523,55 @@ export const App: React.FC = () => {
       <header className="appbar">
         <div className="appbar-left">
           <Sparkles size={22} color="#1a73e8" />
-          <span className="app-title">ConsultSync</span>
+          <span className="app-title">ConsultSync Bengaluru</span>
           <span className="patient-pill">{patientDisplay}</span>
+          {facilities.length > 0 && (
+            <select
+              className="civic-facility-select"
+              title="Select Bengaluru BBMP Namma Clinic / Public Hospital"
+              value={civicContext?.facility_id || facilities[0].facility_id}
+              onChange={(e) => handleSelectFacility(e.target.value)}
+            >
+              {facilities.map((fac) => (
+                <option key={fac.facility_id} value={fac.facility_id}>
+                  {fac.ward_number} • {fac.facility_name}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         <div className="appbar-right">
+          <div className="view-toggle-group" role="tablist" aria-label="Workspace View">
+            <button
+              type="button"
+              className={`view-toggle-btn ${activeView === "reception" ? "active" : ""}`}
+              onClick={() => {
+                setActiveView("reception");
+                fetchReceptionQueue();
+              }}
+            >
+              <ClipboardList size={14} style={{ verticalAlign: "text-bottom", marginRight: 4 }} />
+              Reception Desk
+            </button>
+            <button
+              type="button"
+              className={`view-toggle-btn ${activeView === "opd" ? "active" : ""}`}
+              onClick={() => setActiveView("opd")}
+            >
+              <Headphones size={14} style={{ verticalAlign: "text-bottom", marginRight: 4 }} />
+              Doctor OPD
+            </button>
+            <button
+              type="button"
+              className={`view-toggle-btn ${activeView === "governance" ? "active" : ""}`}
+              onClick={() => setActiveView("governance")}
+            >
+              <Building2 size={14} style={{ verticalAlign: "text-bottom", marginRight: 4 }} />
+              BBMP Governance
+            </button>
+          </div>
+
           {pdfs.length > 0 && (
             <button
               type="button"
@@ -464,16 +622,56 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Main Split Workspace */}
+      {/* Main Split Workspace or BBMP Civic Governance Dashboard */}
+      {activeView === "governance" ? (
+        <div className="governance-main-container">
+          <CivicGovernanceDashboard
+            activeFacilityId={civicContext?.facility_id}
+            onSelectFacility={(fid) => {
+              handleSelectFacility(fid);
+            }}
+          />
+        </div>
+      ) : (
       <div className="main-layout">
         <main className="conversation-col">
+          {/* Live Two-Way Headset Translation Dock in Doctor OPD View */}
+          {activeView === "opd" && sessionId && (
+            <div style={{ padding: "12px 24px 0" }}>
+              {showDoctorTranslator ? (
+                <LiveTranslationPanel
+                  sessionId={sessionId}
+                  role="doctor"
+                  initialLanguage={patientLang}
+                  patientName={patient.name}
+                  facilityName={civicContext?.facility_name}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="tonal-btn"
+                  onClick={() => setShowDoctorTranslator(true)}
+                >
+                  <Headphones size={15} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
+                  Open Live Two-Way Headset Translation &amp; Patient QR
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="chat-scroll" ref={chatScrollRef}>
-            {turns.length === 0 && (
+            {(activeView === "reception" || turns.length === 0) && (
               <div className="hero-greeting">
-                <h1 className="hello-gradient">Hello, Doctor.</h1>
+                <div className="civic-hero-badge">
+                  Reception Intake • {civicContext?.facility_name || "BBMP Namma Clinic OPD"} →{" "}
+                  {civicContext?.referral_hub || "Victoria Hospital (BMCRI)"}
+                </div>
+                <h1 className="hello-gradient">
+                  {activeView === "reception" ? "Reception Desk Intake" : "Doctor OPD Console"}
+                </h1>
                 <p className="hello-sub">
-                  Upload a patient's diagnostic lab PDFs (from any lab chain or unit standard) and
-                  optionally record a spoken symptom note in Hindi, regional languages, or English.
+                  Upload the patient's real diagnostic lab PDFs, prescriptions, or scan reports to
+                  compile a clean chronological medical history for the doctor and pair headsets via QR.
                 </p>
 
                 {/* Clean End-to-End Real Patient Intake Card */}
@@ -520,6 +718,36 @@ export const App: React.FC = () => {
                           />
                         </label>
                       </div>
+                      {translatingVoice && (
+                        <div style={{ marginTop: 8, fontSize: 12.5, color: "#1a73e8", fontWeight: 600 }}>
+                          Translating live speech to clinical English...
+                        </div>
+                      )}
+                      {liveVoiceIntake && (
+                        <div
+                          style={{
+                            marginTop: 10,
+                            padding: "10px 12px",
+                            borderRadius: 10,
+                            background: "#f0f6ff",
+                            border: "1px solid #d2e3fc",
+                            textAlign: "left",
+                            fontSize: 12.5,
+                          }}
+                        >
+                          <div style={{ fontWeight: 700, color: "#174ea6", marginBottom: 4 }}>
+                            Live Translation ({liveVoiceIntake.detected_language || "Audio"} → English)
+                          </div>
+                          <div style={{ color: "#1f1f1f", marginBottom: 4 }}>
+                            “{liveVoiceIntake.english_clinical_summary}”
+                          </div>
+                          {liveVoiceIntake.native_transcript && (
+                            <div style={{ color: "#5f6368", fontSize: 11.5 }}>
+                              Spoken: “{liveVoiceIntake.native_transcript}”
+                            </div>
+                          )}
+                        </div>
+                      )}
                       {audioUrl && (
                         <audio
                           controls
@@ -530,33 +758,60 @@ export const App: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="intake-submit-row" style={{ display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "center" }}>
+                  <div className="intake-submit-row" style={{ display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "center", alignItems: "center" }}>
+                    <select
+                      className="clean-select"
+                      value={patientLang}
+                      onChange={(e) => setPatientLang(e.target.value)}
+                      title="Patient Spoken Language for Headset Translation"
+                    >
+                      {["Kannada", "Hindi", "Tamil", "Telugu", "Marathi", "Bengali", "English"].map((l) => (
+                        <option key={l} value={l}>
+                          Patient Language: {l}
+                        </option>
+                      ))}
+                    </select>
                     <button
                       type="submit"
                       className="google-blue-btn"
                       disabled={!hasReadyFiles || uploading || streaming}
                     >
                       {uploading
-                        ? "Uploading Patient Records..."
-                        : "Start 30-Second Pre-Visit Review"}
+                        ? "Uploading & Compiling History..."
+                        : "Compile Chronological History & Send to Doctor"}
                     </button>
-                    <button
-                      type="button"
-                      className="tonal-btn"
-                      disabled={uploading || streaming}
-                      onClick={handleLoadSamplePacket}
-                    >
-                      ✨ Try Sample Multi-Record Patient (Labs + Rx + Scan)
-                    </button>
-                    <a
-                      href="/api/sample-packet.zip"
-                      className="ghost-btn"
-                      style={{ textDecoration: "none", display: "inline-flex", alignItems: "center" }}
-                    >
-                      ⬇ Sample .zip
-                    </a>
                   </div>
                 </form>
+
+                {receptionQueue.length > 0 && (
+                  <div className="reception-queue-card">
+                    <div className="reception-queue-title">
+                      <strong>Incoming Patients Sent to Doctor ({receptionQueue.length})</strong>
+                      <span>Click any real patient record to open in Doctor OPD</span>
+                    </div>
+                    <div className="reception-queue-list">
+                      {receptionQueue.map((q) => (
+                        <button
+                          key={q.sessionId}
+                          type="button"
+                          className="reception-queue-item"
+                          onClick={() => openQueuedSessionInDoctor(q.sessionId)}
+                        >
+                          <div>
+                            <strong>
+                              {q.patientName}
+                              {q.age ? `, ${q.age}${q.sex ? q.sex.charAt(0) : ""}` : ""}
+                            </strong>
+                            <span className="queue-sub">
+                              {q.wardNumber} • {q.docCount} doc(s) • {q.status}
+                            </span>
+                          </div>
+                          <span className="queue-open-pill">Open in OPD →</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {pdfs.length > 0 && (
                   <>
@@ -649,6 +904,7 @@ export const App: React.FC = () => {
                       key={idx}
                       widget={w}
                       sessionId={sessionId}
+                      civicContext={civicContext}
                       onOpenPdfPage={openPdfPage}
                       onApproved={(pdfExportUrl, doc) => {
                         setSignedPdfUrl(pdfExportUrl);
@@ -740,6 +996,7 @@ export const App: React.FC = () => {
           fhirBundle={fhirBundle}
         />
       </div>
+      )}
 
       {/* Add Reports Modal */}
       {uploadModalOpen && (
@@ -790,9 +1047,10 @@ export const App: React.FC = () => {
 const WidgetRenderer: React.FC<{
   widget: InlineWidget;
   sessionId: string;
+  civicContext?: CivicContext | null;
   onOpenPdfPage: (f: string, p: number, ctx?: string) => void;
   onApproved: (md: string, doc: string) => void;
-}> = ({ widget, sessionId, onOpenPdfPage, onApproved }) => {
+}> = ({ widget, sessionId, civicContext, onOpenPdfPage, onApproved }) => {
   const { widgetType, data } = widget;
 
   if (widgetType === "voice_card") {
@@ -882,6 +1140,7 @@ const WidgetRenderer: React.FC<{
       <ClinicianSignOffPad
         sessionId={sessionId}
         proposal={data}
+        civicContext={civicContext}
         onOpenPdfPage={onOpenPdfPage}
         onApproved={onApproved}
       />

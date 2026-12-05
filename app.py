@@ -7,15 +7,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import mimetypes
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from reportlab.graphics import renderSVG
+from reportlab.graphics.barcode import qr
+from reportlab.graphics.shapes import Drawing
 
 from agents import (
     SESSIONS,
@@ -24,8 +29,12 @@ from agents import (
     create_or_update_session,
 )
 from agents.extractor_agent import IntakeExtractorAgent
-from pipeline import generate_patient_takehome_audio
-from sample_packet import build_sample_packet_zip, build_sample_patient_files
+from civic_governance import (
+    BENGALURU_FACILITIES,
+    build_bbmp_governance_metrics,
+    get_facility_by_id,
+)
+from pipeline import generate_patient_takehome_audio, translate_live_headset_turn
 
 BASE_DIR = Path(__file__).parent
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
@@ -34,6 +43,9 @@ UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 coordinator = CoordinatorAgent()
 voice_extractor = IntakeExtractorAgent()
+
+# Live two-way headset translation rooms keyed by session_id
+TRANSLATION_ROOMS: dict[str, dict[str, Any]] = {}
 
 app = FastAPI(
     title="ConsultSync AI",
@@ -53,7 +65,7 @@ class AgUiRunRequest(BaseModel):
 
 class ApproveProposalRequest(BaseModel):
     session_id: str
-    hospital_name: str = "ConsultSync Outpatient Medical Center"
+    hospital_name: str = "BBMP Namma Clinic — Rajarajeshwari Nagar"
     clinician_name: str
     clinician_reg_id: str = ""
     attested: bool
@@ -63,15 +75,21 @@ class ApproveProposalRequest(BaseModel):
 
 class PatientAudioRequest(BaseModel):
     session_id: str
-    target_language: str = "Hindi"
+    target_language: str = "Kannada"
     approved_orders: list[str] = []
     soap_note: dict[str, str] = {}
+
+
+class CivicContextRequest(BaseModel):
+    session_id: str
+    facility_id: str
 
 
 def _serialize_workspace(sess) -> dict[str, Any]:
     return {
         "sessionId": sess.session_id,
         "patient": sess.patient_meta,
+        "civicContext": sess.civic_context,
         "pdfBaseUrl": sess.pdf_base_url,
         "pdfs": [
             {
@@ -90,7 +108,201 @@ def _serialize_workspace(sess) -> dict[str, Any]:
 
 @app.get("/healthz")
 def healthz() -> dict[str, str]:
-    return {"status": "ok", "service": "consultsync-ai"}
+    return {"status": "ok", "service": "consultsync-bengaluru"}
+
+
+@app.get("/api/civic/facilities")
+def list_bengaluru_facilities() -> dict[str, Any]:
+    """Lists Bengaluru BBMP Namma Clinics & Public Referral Hospitals for civic OPD mode."""
+    return {"city": "Bengaluru", "facilities": BENGALURU_FACILITIES}
+
+
+@app.post("/api/civic/context")
+def update_session_civic_context(req: CivicContextRequest) -> dict[str, Any]:
+    """Updates the active BBMP Namma Clinic / Ward & referral hospital for a consultation session."""
+    sess = create_or_update_session(session_id=req.session_id.strip() or None)
+    sess.civic_context = get_facility_by_id(req.facility_id)
+    sess.patient_meta["department"] = sess.civic_context["facility_name"]
+    return _serialize_workspace(sess)
+
+
+@app.get("/api/civic/governance-metrics")
+def get_bbmp_governance_metrics() -> dict[str, Any]:
+    """Returns DPDP-compliant, strictly de-identified BBMP Ward Health & OPD Reliability telemetry."""
+    return build_bbmp_governance_metrics(SESSIONS)
+
+
+@app.get("/api/civic/session-qr/{session_id}")
+def get_patient_join_qr_svg(
+    session_id: str,
+    request: Request,
+    lang: str = "Kannada",
+    base_url: str = "",
+) -> Response:
+    """Generates a crisp SVG QR code so the patient's phone joins the live two-way headset translation room."""
+    origin = (base_url.strip().rstrip("/") if base_url.strip() else str(request.base_url).rstrip("/"))
+    join_url = f"{origin}/?mode=patient&session={quote(session_id)}&lang={quote(lang)}"
+    widget = qr.QrCodeWidget(join_url)
+    bounds = widget.getBounds()
+    w = max(1.0, bounds[2] - bounds[0])
+    h = max(1.0, bounds[3] - bounds[1])
+    size = 220.0
+    d = Drawing(size, size, transform=[size / w, 0, 0, size / h, 0, 0])
+    d.add(widget)
+    svg_str = renderSVG.drawToString(d)
+    return Response(content=svg_str, media_type="image/svg+xml")
+
+
+@app.get("/api/reception/queue")
+def list_reception_queue() -> dict[str, Any]:
+    """Lists all real patients checked in at Reception with uploaded reports ready for the Doctor."""
+    items = []
+    for sess in reversed(list(SESSIONS.values())):
+        if not sess.pdf_files and not sess.audio_bytes:
+            continue
+        status = (
+            "Signed & Completed"
+            if sess.signed_export
+            else ("Brief Ready for Doctor" if sess.pending_proposal else "Reports Uploaded")
+        )
+        items.append(
+            {
+                "sessionId": sess.session_id,
+                "patientName": sess.patient_meta.get("name") or "Incoming Patient",
+                "age": sess.patient_meta.get("age"),
+                "sex": sess.patient_meta.get("sex") or "",
+                "facilityName": sess.civic_context.get("facility_name", "BBMP Namma Clinic"),
+                "wardNumber": sess.civic_context.get("ward_number", "Ward 160"),
+                "docCount": len(sess.pdf_files),
+                "hasAudio": sess.audio_bytes is not None,
+                "status": status,
+                "safetyAlertsCount": len((sess.compiled_history or {}).get("safety_alerts") or []),
+            }
+        )
+    return {"queue": items}
+
+
+@app.get("/api/agent/session/{session_id}")
+def get_existing_session(session_id: str) -> dict[str, Any]:
+    """Loads an existing consultation session (e.g., sent from Reception Desk to Doctor Console)."""
+    sess = create_or_update_session(session_id=session_id)
+    return _serialize_workspace(sess)
+
+
+@app.websocket("/ws/translate/{session_id}")
+async def websocket_two_way_headset_translate(
+    websocket: WebSocket,
+    session_id: str,
+    role: str = "doctor",
+    lang: str = "Kannada",
+) -> None:
+    """Real-time two-way headset live translation room between Doctor (English) and Patient (Kannada/Regional).
+
+    - Patient headset speaks Kannada/Hindi/Tamil/Telugu -> Doctor headset hears English + sees transcript.
+    - Doctor headset speaks English -> Patient headset hears Kannada/Hindi/Tamil/Telugu + sees transcript.
+    """
+    await websocket.accept()
+    clean_role = "patient" if role.lower() == "patient" else "doctor"
+    sess = create_or_update_session(session_id=session_id)
+
+    room = TRANSLATION_ROOMS.setdefault(
+        session_id,
+        {"doctor": None, "patient": None, "patient_lang": lang or "Kannada", "history": []},
+    )
+    if lang:
+        room["patient_lang"] = lang
+    room[clean_role] = websocket
+
+    async def broadcast(payload: dict[str, Any]) -> None:
+        for rkey in ("doctor", "patient"):
+            sock = room.get(rkey)
+            if sock is not None:
+                try:
+                    await sock.send_json(payload)
+                except Exception:
+                    room[rkey] = None
+
+    async def broadcast_presence() -> None:
+        await broadcast(
+            {
+                "type": "presence",
+                "doctorConnected": room.get("doctor") is not None,
+                "patientConnected": room.get("patient") is not None,
+                "patientLanguage": room["patient_lang"],
+            }
+        )
+
+    await broadcast_presence()
+    if room["history"]:
+        await websocket.send_json({"type": "history", "turns": room["history"][-20:]})
+
+    try:
+        while True:
+            msg = await websocket.receive_json()
+            action = msg.get("action")
+
+            if action == "set_language":
+                new_lang = (msg.get("language") or "Kannada").strip()
+                room["patient_lang"] = new_lang
+                await broadcast_presence()
+                continue
+
+            if action == "speak":
+                b64 = msg.get("data") or ""
+                mime = msg.get("mimeType") or "audio/webm"
+                if not b64:
+                    await websocket.send_json({"type": "error", "message": "Empty audio clip."})
+                    continue
+
+                await broadcast({"type": "status", "speaker": clean_role, "state": "translating"})
+                raw_audio = base64.b64decode(b64)
+                try:
+                    result = await asyncio.to_thread(
+                        translate_live_headset_turn,
+                        raw_audio,
+                        mime,
+                        clean_role,
+                        room["patient_lang"],
+                    )
+                except Exception as exc:
+                    await broadcast({"type": "error", "message": f"Translation error: {exc}"})
+                    continue
+
+                turn_entry = {
+                    "id": f"tr-{len(room['history']) + 1}",
+                    "speaker": result["speaker"],
+                    "detectedLanguage": result["detectedLanguage"],
+                    "targetLanguage": result["targetLanguage"],
+                    "originalText": result["originalText"],
+                    "translatedText": result["translatedText"],
+                    "latencyMs": result["latencyMs"],
+                }
+                room["history"].append(turn_entry)
+
+                # Sync patient spoken statements into session.voice_intake for SOAP note continuity
+                if clean_role == "patient" and result["translatedText"]:
+                    prev_summary = (sess.voice_intake or {}).get("english_clinical_summary") or ""
+                    prev_native = (sess.voice_intake or {}).get("native_transcript") or ""
+                    sess.voice_intake = {
+                        "detected_language": result["detectedLanguage"],
+                        "native_transcript": f"{prev_native} {result['originalText']}".strip(),
+                        "english_clinical_summary": f"{prev_summary} {result['translatedText']}".strip(),
+                        "reported_symptoms": (sess.voice_intake or {}).get("reported_symptoms") or [],
+                        "medication_adherence_note": "Captured via live headset translation",
+                    }
+
+                await broadcast(
+                    {
+                        "type": "translation",
+                        **turn_entry,
+                        "audioBase64": result["audioBase64"],
+                        "audioMime": result["audioMime"],
+                    }
+                )
+    except WebSocketDisconnect:
+        if room.get(clean_role) is websocket:
+            room[clean_role] = None
+        await broadcast_presence()
 
 
 @app.post("/api/agent/session")
@@ -249,34 +461,6 @@ def download_signed_clinical_pdf(session_id: str, download: bool = False) -> Str
             "Content-Disposition": f'{disposition}; filename="Consultation_Summary_{p_slug}.pdf"',
         },
     )
-
-
-@app.get("/api/sample-packet.zip")
-def download_sample_packet() -> StreamingResponse:
-    """Downloads a 4-file multi-record synthetic patient packet (2 Labs + Rx + USG Scan) for judges."""
-    zip_bytes = build_sample_packet_zip()
-    return StreamingResponse(
-        iter([zip_bytes]),
-        media_type="application/zip",
-        headers={"Content-Disposition": 'attachment; filename="ConsultSync_Sample_Patient_Packet.zip"'},
-    )
-
-
-@app.post("/api/agent/load-sample-packet")
-def load_sample_packet(session_id: str = "") -> dict[str, Any]:
-    """Attaches the 4 synthetic multi-record clinical PDFs directly into a live session for 1-click judging."""
-    files = build_sample_patient_files()
-    mimes = {fn: "application/pdf" for fn in files}
-    sess = create_or_update_session(
-        session_id=session_id.strip() or None,
-        pdf_files=files,
-        document_mimes=mimes,
-    )
-    session_dir = UPLOADS_DIR / sess.session_id
-    session_dir.mkdir(parents=True, exist_ok=True)
-    for fname, raw in files.items():
-        (session_dir / fname).write_bytes(raw)
-    return _serialize_workspace(sess)
 
 
 @app.post("/api/agent/patient-audio")

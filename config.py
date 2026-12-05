@@ -1,6 +1,6 @@
 import os
+import threading
 
-import httpx2 as httpx
 from dotenv import load_dotenv
 from google import genai
 
@@ -9,18 +9,32 @@ load_dotenv(override=True)
 os.environ.pop("GOOGLE_API_KEY", None)
 _API_KEY = os.environ["GEMINI_API_KEY"]
 
-# Bind to IPv4 (0.0.0.0) so broken venue/ISP IPv6 routes never stall live API calls
-_IPV4_HTTP_ARGS = {
-    "client_args": {"transport": httpx.HTTPTransport(local_address="0.0.0.0")},
-    "async_client_args": {"transport": httpx.AsyncHTTPTransport(local_address="0.0.0.0")},
-}
+_TLS = threading.local()
+
+
+def get_client() -> genai.Client:
+    """Returns a thread-local v1 genai.Client so parallel threads never deadlock httpx2."""
+    c = getattr(_TLS, "v1_client", None)
+    if c is None:
+        c = genai.Client(api_key=_API_KEY, http_options={"timeout": 45_000})
+        _TLS.v1_client = c
+    return c
+
+
+def get_beta_client() -> genai.Client:
+    """Returns a thread-local v1beta genai.Client so parallel threads never deadlock httpx2."""
+    c = getattr(_TLS, "beta_client", None)
+    if c is None:
+        c = genai.Client(api_key=_API_KEY, http_options={"api_version": "v1beta", "timeout": 45_000})
+        _TLS.beta_client = c
+    return c
 
 MODEL_IDS = {
-    # Gemini 4 reasoning and coding models (1M unified context + long decode)
-    "frontier_deep": "gemini-4-carbon",
-    "frontier_fast": "gemini-4-neon",
+    # Gemini 4 reasoning and coding models (defaulting to gemini-4-hydrogen where neon/carbon hit 429 quota)
+    "frontier_deep": os.getenv("GEMINI_FRONTIER_DEEP", "gemini-4-hydrogen"),
+    "frontier_fast": os.getenv("GEMINI_FRONTIER_FAST", "gemini-4-hydrogen"),
     "fast_workhorse": "gemini-4-hydrogen",
-    "frontier_argon": "gemini-4-argon",
+    "frontier_argon": "gemini-4-hydrogen",
     "text_fast_lite": "gemini-3.5-flash-lite",
     # Calibrated multimodal routing, gating, and rubric scoring (v1beta)
     "decisions": "gemini-decision-1",
@@ -48,14 +62,14 @@ MODEL_IDS = {
     "gemma_moe": "gemma-4-26b-a4b-it",
 }
 
-# Stable v1 client for Interactions API model calls
+# Stable v1 client for Gemini model calls
 client = genai.Client(
     api_key=_API_KEY,
-    http_options={**_IPV4_HTTP_ARGS},
+    http_options={"timeout": 60_000},
 )
 
-# v1beta client for Managed Agents, Environments, and the Decisions API
+# v1beta client for Interactions API, Managed Agents, and the Decisions API
 beta_client = genai.Client(
     api_key=_API_KEY,
-    http_options={"api_version": "v1beta", **_IPV4_HTTP_ARGS},
+    http_options={"api_version": "v1beta", "timeout": 60_000},
 )

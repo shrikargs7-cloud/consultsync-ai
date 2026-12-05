@@ -12,6 +12,65 @@ export interface PatientMeta {
   department?: string;
 }
 
+export interface CivicContext {
+  facility_id: string;
+  facility_name: string;
+  ward_number: string;
+  ward_name: string;
+  zone: string;
+  facility_type: string;
+  referral_hub: string;
+}
+
+export interface WardGovernanceRow {
+  facility_id: string;
+  ward_number: string;
+  ward_name: string;
+  zone: string;
+  facility_name: string;
+  referral_hub: string;
+  consults_synthesized: number;
+  signed_consults: number;
+  glycemic_drift_flags: number;
+  renal_ckd_flags: number;
+  safety_alerts_intercepted: number;
+  repeat_tests_avoided: number;
+  kannada_care_plans: number;
+  minutes_saved: number;
+  live_sessions_added: number;
+}
+
+export interface CivicGovernanceMetrics {
+  generatedAt: string;
+  city: string;
+  privacyCompliance: string;
+  liveTelemetry: {
+    liveConsultsProcessed: number;
+    liveDoctorSignOffs: number;
+    liveSafetyAlertsIntercepted: number;
+    liveKannadaCarePlans: number;
+  };
+  summaryKpis: {
+    totalConsultsSynthesized: number;
+    doctorSignedConsults: number;
+    safetyAlertsIntercepted: number;
+    glycemicDriftFlags: number;
+    renalCkdFlags: number;
+    repeatTestsAvoided: number;
+    estimatedCitizenSavingsInr: number;
+    kannadaCarePlansGenerated: number;
+    doctorHoursSaved: number;
+    abhaFhirContinuityPct: number;
+  };
+  wards: WardGovernanceRow[];
+  governanceAlerts: {
+    severity: string;
+    ward: string;
+    title: string;
+    action: string;
+  }[];
+}
+
 export interface TrajectoryPoint {
   canonical_key: string;
   display_name: string;

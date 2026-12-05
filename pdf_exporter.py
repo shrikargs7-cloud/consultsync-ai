@@ -8,8 +8,10 @@ possible suggestions, and the attending physician's primary decisions & signatur
 from __future__ import annotations
 
 from io import BytesIO
+import json
 from typing import Any
 
+from reportlab.graphics.barcode import qr
 from reportlab.graphics.shapes import Drawing, Rect
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
@@ -56,6 +58,19 @@ def _esc(text: Any) -> str:
     )
 
 
+def _qr_referral_drawing(payload: dict[str, Any], size_mm: float = 24.0) -> Drawing:
+    """Renders a crisp monochrome QR code encoding the Citizen Continuity & Referral Passport."""
+    raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))[:420]
+    widget = qr.QrCodeWidget(raw)
+    bounds = widget.getBounds()
+    w = max(1.0, bounds[2] - bounds[0])
+    h = max(1.0, bounds[3] - bounds[1])
+    size_pt = size_mm * mm
+    d = Drawing(size_pt, size_pt, transform=[size_pt / w, 0, 0, size_pt / h, 0, 0])
+    d.add(widget)
+    return d
+
+
 def build_monochrome_clinical_pdf(
     *,
     hospital_name: str,
@@ -69,6 +84,8 @@ def build_monochrome_clinical_pdf(
     possible_suggestions: list[str],
     approved_orders: list[str],
     soap_note: dict[str, str],
+    civic_context: dict[str, Any] | None = None,
+    session_id: str = "",
 ) -> bytes:
     buf = BytesIO()
     doc = SimpleDocTemplate(
@@ -95,7 +112,14 @@ def build_monochrome_clinical_pdf(
     story: list[Any] = []
 
     # 1. Compact Monochrome Hospital Header + Logo + Reviewing Doctor
-    hosp_title = hospital_name.strip() or "ConsultSync Outpatient Medical Center"
+    civic = civic_context or {}
+    hosp_title = hospital_name.strip() or civic.get("facility_name") or "BBMP Namma Clinic — Bengaluru"
+    civic_subline = (
+        f"Citizen-First Bengaluru OPD Referral Passport • {civic.get('ward_number', 'Ward 160')} "
+        f"({civic.get('ward_name', 'Rajarajeshwari Nagar')}) • Referral Hub: {civic.get('referral_hub', 'Victoria Hospital (BMCRI)')}"
+        if civic
+        else "Outpatient Pre-Visit Medical History & Physician Consultation Record"
+    )
     doc_reg_line = f"Reg. No: {clinician_reg_id.strip()}" if clinician_reg_id.strip() else "Attending Physician"
     header_tbl = Table(
         [
@@ -103,7 +127,7 @@ def build_monochrome_clinical_pdf(
                 _monochrome_hospital_logo(28),
                 [
                     Paragraph(_esc(hosp_title.upper()), s_hosp),
-                    Paragraph("Outpatient Pre-Visit Medical History &amp; Physician Consultation Record", s_sub),
+                    Paragraph(_esc(civic_subline), s_sub),
                 ],
                 [
                     Paragraph(f"Reviewed By: {_esc(clinician_name)}", s_doc),
@@ -302,15 +326,31 @@ def build_monochrome_clinical_pdf(
     )
     story.append(soap_tbl)
 
-    # 7. Physician Signature Block & Non-Replacement Clinical Notice
+    # 7. Citizen Continuity QR Referral Passport + Physician Signature Block
     story.append(Spacer(1, 5 * mm))
+    qr_payload = {
+        "net": "BBMP-ConsultSync-BLR",
+        "sid": session_id or "opd",
+        "abha": patient.get("abha_id") or "pending",
+        "ward": civic.get("ward_number", "Ward 160"),
+        "from": hosp_title[:42],
+        "to": civic.get("referral_hub", "Victoria Hospital (BMCRI)")[:36],
+        "dr": clinician_name[:32],
+        "at": signed_at,
+        "orders": approved_orders[:3],
+    }
+    qr_drawing = _qr_referral_drawing(qr_payload, size_mm=23.0)
+
     sig_tbl = Table(
         [
             [
+                qr_drawing,
                 Paragraph(
-                    "<i>Notice: Pre-visit medical history synthesis is intended solely to assist the attending physician "
-                    "with longitudinal context and avoid unnecessary duplicate tests or costs. All clinical diagnoses, "
-                    "prescriptions, and primary treatment decisions are made exclusively by the signing physician.</i>",
+                    "<b>ABHA / HL7 FHIR R4 Citizen Referral QR Passport</b><br/>"
+                    "Scan at receiving Bengaluru public hospital (e.g., Victoria / KC General / Bowring) to load verified "
+                    "longitudinal labs &amp; approved orders without repeating tests.<br/>"
+                    "<i>Notice: Pre-visit synthesis assists the attending physician; all clinical diagnoses and treatment "
+                    "decisions are made exclusively by the signing doctor.</i>",
                     s_foot,
                 ),
                 Paragraph(
@@ -320,7 +360,7 @@ def build_monochrome_clinical_pdf(
                 ),
             ]
         ],
-        colWidths=[116 * mm, 66 * mm],
+        colWidths=[26 * mm, 96 * mm, 60 * mm],
     )
     sig_tbl.setStyle(
         TableStyle(
