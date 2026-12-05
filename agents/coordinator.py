@@ -37,7 +37,7 @@ from clinical_engine import (
     normalize_and_analyze_observations,
     reconcile_patient_identity,
 )
-from config import MODEL_IDS, beta_client, client
+from config import MODEL_IDS, beta_client, client, generate_content_resilient
 from pipeline import lookup_clinical_guidelines, verify_clinical_proposal
 from pdf_exporter import build_monochrome_clinical_pdf
 from vector_store import clinical_vector_store
@@ -981,12 +981,15 @@ class CoordinatorAgent:
                 # 2. Deterministic FHIR Normalization, CKD-EPI 2021 & Cross-Record Safety Rules
                 yield from _emit_tool_step("normalize_to_fhir_and_detect_drift", {})
 
-                # 3. Semantic Vector Search (ChromaDB + Gemini Embeddings)
-                symptoms_q = (
-                    (session.voice_intake or {}).get("english_clinical_summary")
-                    or "chronic diabetes kidney creatinine HbA1c duplicate medication safety"
-                )
-                yield from _emit_tool_step("semantic_clinical_search", {"query": symptoms_q})
+                # 3. Semantic Vector Search (ChromaDB + Gemini Embeddings) grounded strictly in real session data
+                real_terms = [
+                    (session.voice_intake or {}).get("english_clinical_summary") or "",
+                    *[str(t.get("display_name", "")) for t in (session.normalized_fhir or {}).get("trajectories", [])],
+                    *[str(a.get("title", "")) for a in (session.compiled_history or {}).get("safety_alerts", [])],
+                ]
+                symptoms_q = " ".join(x for x in real_terms if x).strip()
+                if symptoms_q:
+                    yield from _emit_tool_step("semantic_clinical_search", {"query": symptoms_q})
 
                 # 4. Calibrated Decisions API Triage Gate
                 yield from _emit_tool_step("run_calibrated_decisions_gate", {})
@@ -1007,8 +1010,8 @@ class CoordinatorAgent:
                     "conditions": (session.compiled_history or {}).get("conditions", []),
                     "decision_gate": session.decision_gate,
                 }
-                synth_resp = client.models.generate_content(
-                    model=active_model,
+                synth_resp = generate_content_resilient(
+                    primary_model=active_model,
                     contents=(
                         "You are ConsultSync Bengaluru, a calm, strictly non-diagnostic Pre-Visit Clinical Assistant.\n"
                         "Based ONLY on the verified clinical data below, produce the structured JSON proposal for the attending doctor.\n"
@@ -1050,8 +1053,8 @@ class CoordinatorAgent:
                     "medications": (session.compiled_history or {}).get("medications", []),
                     "imaging_reports": (session.compiled_history or {}).get("imaging_reports", []),
                 }
-                qa_resp = client.models.generate_content(
-                    model=active_model,
+                qa_resp = generate_content_resilient(
+                    primary_model=active_model,
                     contents=(
                         f"{COORDINATOR_INSTRUCTION}\n\n"
                         f"PATIENT_CHART:\n{json.dumps(qa_ctx, ensure_ascii=False)[:10000]}\n\n"

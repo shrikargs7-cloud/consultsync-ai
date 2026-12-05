@@ -9,4 +9,4 @@ fi
 
 PORT="${PORT:-8765}"
 echo "Starting ConsultSync AI (End-to-End React + AG-UI + FastAPI) at http://127.0.0.1:${PORT} ..."
-exec .venv/bin/uvicorn app:app --host 127.0.0.1 --port "${PORT}"
+exec .venv/bin/uvicorn app:app --host 0.0.0.0 --port "${PORT}"

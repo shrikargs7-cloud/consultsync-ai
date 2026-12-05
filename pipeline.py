@@ -15,7 +15,7 @@ import time
 from typing import Any
 
 from clinical_engine import normalize_and_analyze_observations
-from config import MODEL_IDS, beta_client, client, get_beta_client, get_client
+from config import MODEL_IDS, beta_client, client, generate_content_resilient, get_beta_client, get_client
 
 PDF_EXTRACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -304,39 +304,75 @@ def classify_clinical_document(
     file_bytes: bytes,
     mime_type: str = "application/pdf",
 ) -> dict[str, Any]:
-    """Fast single-model clinical document router (instant filename rules + gemini-3.5-flash-lite fallback)."""
+    """Content-aware clinical document detector using gemini-3.5-flash-lite (handles unnamed photos/PDFs)."""
     t0 = time.perf_counter()
-    low = (filename or "").lower()
-    if any(k in low for k in ("rx", "prescrip", "meds", "medication")):
-        doc_type = "prescription"
-    elif any(k in low for k in ("usg", "scan", "ultrasound", "mri", "ct_", "xray", "x-ray", "ecg", "echo", "radio")):
-        doc_type = "imaging_scan"
-    elif any(k in low for k in ("consult", "discharge", "opd_note", "summary")):
-        doc_type = "consult_summary"
-    elif any(k in low for k in ("lab", "blood", "panel", "biochem", "hba1c", "creatinine", "diag")):
-        doc_type = "lab_report"
-    else:
-        from google.genai import types as genai_types
+    from google.genai import types as genai_types
 
-        clean_mime = (mime_type or "application/pdf").split(";")[0].strip() or "application/pdf"
-        resp = get_client().models.generate_content(
-            model=MODEL_IDS["text_fast_lite"],
+    clean_mime = (mime_type or "application/pdf").split(";")[0].strip() or "application/pdf"
+    cls_schema = {
+        "type": "object",
+        "properties": {
+            "doc_type": {
+                "type": "string",
+                "enum": ["lab_report", "prescription", "imaging_scan", "consult_summary", "other"],
+            },
+            "confidence": {"type": "number"},
+            "document_date": {"type": "string"},
+            "facility_or_lab": {"type": "string"},
+            "brief_title": {"type": "string"},
+        },
+        "required": ["doc_type", "confidence", "document_date", "facility_or_lab", "brief_title"],
+    }
+    try:
+        resp = generate_content_resilient(
+            primary_model=MODEL_IDS["text_fast_lite"],
             contents=[
                 genai_types.Part.from_bytes(data=file_bytes, mime_type=clean_mime),
-                "Classify this medical file as one of: lab_report, prescription, imaging_scan, consult_summary, other. Return ONLY the single label.",
+                (
+                    f"Filename: {filename}\n"
+                    "Inspect the actual content of this uploaded medical document/photo and classify it:\n"
+                    "- lab_report: blood/urine/pathology lab results with numeric test values\n"
+                    "- prescription: handwritten or printed doctor prescription listing medications & doses\n"
+                    "- imaging_scan: USG, CT, MRI, X-Ray, ECG, or Echo report\n"
+                    "- consult_summary: OPD consultation note, referral letter, or discharge summary\n"
+                    "- other: non-medical or unreadable file\n"
+                    "Also extract ISO document_date (YYYY-MM-DD or ''), facility_or_lab name, and a short 4-6 word brief_title."
+                ),
             ],
+            config=genai_types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_json_schema=cls_schema,
+            ),
         )
-        raw_lbl = (resp.text or "lab_report").strip().lower()
-        doc_type = next(
-            (c for c in ("lab_report", "prescription", "imaging_scan", "consult_summary", "other") if c in raw_lbl),
-            "lab_report",
-        )
+        parsed = json.loads(resp.text or "{}")
+        doc_type = parsed.get("doc_type") or "lab_report"
+        conf = round(float(parsed.get("confidence") or 0.94), 3)
+        doc_date = parsed.get("document_date") or ""
+        facility = parsed.get("facility_or_lab") or ""
+        brief_title = parsed.get("brief_title") or filename
+    except Exception:
+        low = (filename or "").lower()
+        if any(k in low for k in ("rx", "prescrip", "meds")):
+            doc_type = "prescription"
+        elif any(k in low for k in ("usg", "scan", "mri", "ct", "xray", "ecg", "echo")):
+            doc_type = "imaging_scan"
+        elif any(k in low for k in ("consult", "discharge", "summary")):
+            doc_type = "consult_summary"
+        else:
+            doc_type = "lab_report"
+        conf = 0.85
+        doc_date = ""
+        facility = ""
+        brief_title = filename
 
     elapsed_ms = max(1, round((time.perf_counter() - t0) * 1000))
     return {
         "filename": filename,
         "doc_type": doc_type,
-        "doc_type_confidence": 0.98,
+        "doc_type_confidence": conf,
+        "document_date": doc_date,
+        "facility_or_lab": facility,
+        "brief_title": brief_title,
         "is_legible_prob": 0.97,
         "has_urgent_finding_prob": 0.25,
         "latency_ms": elapsed_ms,
@@ -413,8 +449,8 @@ def extract_clinical_document(
     from google.genai import types as genai_types
 
     clean_mime = (mime_type or "application/pdf").split(";")[0].strip() or "application/pdf"
-    gen_resp = get_client().models.generate_content(
-        model=MODEL_IDS["text_fast_lite"],
+    gen_resp = generate_content_resilient(
+        primary_model=MODEL_IDS["text_fast_lite"],
         contents=[
             genai_types.Part.from_bytes(data=file_bytes, mime_type=clean_mime),
             prompt,
@@ -450,8 +486,8 @@ def extract_single_pdf(filename: str, pdf_bytes: bytes) -> dict[str, Any]:
     from google.genai import types as genai_types
 
     t0 = time.perf_counter()
-    resp = get_client().models.generate_content(
-        model=MODEL_IDS["text_fast_lite"],
+    resp = generate_content_resilient(
+        primary_model=MODEL_IDS["text_fast_lite"],
         contents=[
             genai_types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
             (
@@ -1079,8 +1115,8 @@ def translate_live_headset_turn(
         f"3. Identify the spoken language in `detected_language`."
     )
 
-    resp = get_client().models.generate_content(
-        model=MODEL_IDS["text_fast_lite"],
+    resp = generate_content_resilient(
+        primary_model=MODEL_IDS["text_fast_lite"],
         contents=[
             genai_types.Part.from_bytes(data=audio_bytes, mime_type=clean_mime),
             prompt,

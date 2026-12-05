@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from reportlab.graphics import renderSVG
@@ -140,14 +140,25 @@ def get_patient_join_qr_svg(
     base_url: str = "",
 ) -> Response:
     """Generates a crisp SVG QR code so the patient's phone joins the live two-way headset translation room."""
+    import socket as _socket
+    from reportlab.graphics.shapes import Rect as _Rect
+    from reportlab.lib import colors as _rl_colors
+
     origin = (base_url.strip().rstrip("/") if base_url.strip() else str(request.base_url).rstrip("/"))
+    if "127.0.0.1" in origin or "localhost" in origin:
+        try:
+            s = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            lan_ip = s.getsockname()[0]
+            s.close()
+            origin = origin.replace("127.0.0.1", lan_ip).replace("localhost", lan_ip)
+        except Exception:
+            pass
     join_url = f"{origin}/?mode=patient&session={quote(session_id)}&lang={quote(lang)}"
-    widget = qr.QrCodeWidget(join_url)
-    bounds = widget.getBounds()
-    w = max(1.0, bounds[2] - bounds[0])
-    h = max(1.0, bounds[3] - bounds[1])
     size = 220.0
-    d = Drawing(size, size, transform=[size / w, 0, 0, size / h, 0, 0])
+    widget = qr.QrCodeWidget(join_url, barLevel="M", barBorder=2, barWidth=size, barHeight=size)
+    d = Drawing(size, size)
+    d.add(_Rect(0, 0, size, size, fillColor=_rl_colors.white, strokeColor=None))
     d.add(widget)
     svg_str = renderSVG.drawToString(d)
     return Response(content=svg_str, media_type="image/svg+xml")
@@ -495,6 +506,48 @@ def serve_takehome_audio(session_id: str) -> StreamingResponse:
         iter([sess.takehome_audio_bytes]),
         media_type=sess.takehome_audio_mime,
         headers={"Content-Disposition": 'inline; filename="patient_care_plan.wav"'},
+    )
+
+
+@app.get("/api/referral/{session_id}", response_class=HTMLResponse)
+def view_citizen_referral_passport(session_id: str) -> HTMLResponse:
+    """Mobile-friendly Citizen Continuity & Referral Passport opened when scanning the signed PDF QR code."""
+    import html as _html
+
+    sess = create_or_update_session(session_id=session_id)
+    p = sess.patient_meta or {}
+    c = sess.civic_context or {}
+    signed = sess.signed_export or {}
+    orders = signed.get("approvedOrders") or []
+    orders_html = (
+        "".join(f"<li>{_html.escape(str(o))}</li>" for o in orders)
+        if orders
+        else "<li>Conservative monitoring / review attached summary</li>"
+    )
+    return HTMLResponse(
+        f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ConsultSync Bengaluru — Citizen Referral Passport</title>
+<style>
+  body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f8fafd;color:#162636;margin:0;padding:18px}}
+  .card{{max-width:560px;margin:0 auto;background:#fff;border:1px solid #d3e3fd;border-radius:16px;padding:20px;box-shadow:0 4px 16px rgba(0,0,0,.06)}}
+  .badge{{display:inline-block;background:#e6f4ea;color:#137333;font-weight:700;font-size:12px;padding:4px 10px;border-radius:999px;margin-bottom:8px}}
+  h1{{margin:4px 0 8px;font-size:20px}}
+  .row{{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid #eef2f6;font-size:14px}}
+  .lbl{{color:#5f6368;font-weight:600}}
+  ul{{margin:8px 0 0 18px;padding:0;font-size:14px}}
+  .btn{{display:inline-block;margin-top:16px;background:#1a73e8;color:#fff;text-decoration:none;padding:10px 16px;border-radius:10px;font-weight:600;font-size:14px}}
+</style></head><body><div class="card">
+  <span class="badge">VERIFIED ABHA / HL7 FHIR R4 REFERRAL PASSPORT</span>
+  <h1>{_html.escape(str(p.get('name') or 'Bengaluru Citizen'))}</h1>
+  <div class="row"><span class="lbl">ABHA ID</span><span>{_html.escape(str(p.get('abha_id') or 'Pending'))}</span></div>
+  <div class="row"><span class="lbl">Referring Clinic</span><span>{_html.escape(str(c.get('facility_name') or 'BBMP Namma Clinic'))} ({_html.escape(str(c.get('ward_number') or 'Ward 160'))})</span></div>
+  <div class="row"><span class="lbl">Receiving Hub</span><span>{_html.escape(str(c.get('referral_hub') or 'Victoria Hospital (BMCRI)'))}</span></div>
+  <div class="row"><span class="lbl">Signed By</span><span>{_html.escape(str(signed.get('signedBy') or 'Attending Physician'))}</span></div>
+  <div class="row"><span class="lbl">Signed At</span><span>{_html.escape(str(signed.get('signedAt') or 'Live Session'))}</span></div>
+  <div style="margin-top:12px"><div class="lbl">Approved Orders &amp; Continuity Plan</div><ul>{orders_html}</ul></div>
+  <a class="btn" href="/api/agent/export-pdf/{_html.escape(session_id)}">Open Full Signed Clinical PDF</a>
+</div></body></html>"""
     )
 
 

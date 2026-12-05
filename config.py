@@ -29,6 +29,37 @@ def get_beta_client() -> genai.Client:
         _TLS.beta_client = c
     return c
 
+
+def generate_content_resilient(
+    *,
+    contents,
+    config=None,
+    primary_model: str = "gemini-3.5-flash-lite",
+    fallback_models: tuple[str, ...] = ("gemini-4-hydrogen",),
+):
+    """Calls generate_content with automatic retry + model fallback on transient 503/429 spikes."""
+    import time as _time
+
+    candidates = [primary_model, *[m for m in fallback_models if m != primary_model]]
+    last_exc: Exception | None = None
+    for model_name in candidates:
+        for attempt in range(2):
+            try:
+                return get_client().models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc)
+                if any(code in msg for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "DEADLINE")):
+                    _time.sleep(0.8 * (attempt + 1))
+                    continue
+                raise
+    assert last_exc is not None
+    raise last_exc
+
 MODEL_IDS = {
     # Gemini 4 reasoning and coding models (defaulting to gemini-4-hydrogen where neon/carbon hit 429 quota)
     "frontier_deep": os.getenv("GEMINI_FRONTIER_DEEP", "gemini-4-hydrogen"),

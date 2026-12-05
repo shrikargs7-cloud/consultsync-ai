@@ -19,6 +19,7 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import (
     HRFlowable,
+    KeepTogether,
     Paragraph,
     SimpleDocTemplate,
     Spacer,
@@ -58,15 +59,18 @@ def _esc(text: Any) -> str:
     )
 
 
-def _qr_referral_drawing(payload: dict[str, Any], size_mm: float = 24.0) -> Drawing:
-    """Renders a crisp monochrome QR code encoding the Citizen Continuity & Referral Passport."""
-    raw = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))[:420]
-    widget = qr.QrCodeWidget(raw)
-    bounds = widget.getBounds()
-    w = max(1.0, bounds[2] - bounds[0])
-    h = max(1.0, bounds[3] - bounds[1])
+def _qr_referral_drawing(qr_value: str, size_mm: float = 28.0) -> Drawing:
+    """Renders a crisp, standards-compliant monochrome QR code with white quiet zone."""
     size_pt = size_mm * mm
-    d = Drawing(size_pt, size_pt, transform=[size_pt / w, 0, 0, size_pt / h, 0, 0])
+    widget = qr.QrCodeWidget(
+        qr_value,
+        barLevel="M",
+        barBorder=2,
+        barWidth=size_pt,
+        barHeight=size_pt,
+    )
+    d = Drawing(size_pt, size_pt)
+    d.add(Rect(0, 0, size_pt, size_pt, strokeColor=LIGHT_RULE, fillColor=colors.white, strokeWidth=0.5))
     d.add(widget)
     return d
 
@@ -99,10 +103,10 @@ def build_monochrome_clinical_pdf(
     )
 
     base = getSampleStyleSheet()
-    s_hosp = ParagraphStyle("Hosp", parent=base["Normal"], fontName="Helvetica-Bold", fontSize=13, leading=15, textColor=BLACK)
-    s_sub = ParagraphStyle("Sub", parent=base["Normal"], fontName="Helvetica", fontSize=8.2, leading=10.5, textColor=GRAY)
-    s_doc = ParagraphStyle("Doc", parent=base["Normal"], fontName="Helvetica-Bold", fontSize=8.8, leading=11, alignment=2, textColor=BLACK)
-    s_doc_sub = ParagraphStyle("DocSub", parent=base["Normal"], fontName="Helvetica", fontSize=8, leading=10, alignment=2, textColor=GRAY)
+    s_hosp = ParagraphStyle("Hosp", parent=base["Normal"], fontName="Helvetica-Bold", fontSize=11.5, leading=13.5, textColor=BLACK)
+    s_sub = ParagraphStyle("Sub", parent=base["Normal"], fontName="Helvetica", fontSize=7.8, leading=10, textColor=GRAY)
+    s_doc = ParagraphStyle("Doc", parent=base["Normal"], fontName="Helvetica-Bold", fontSize=8.5, leading=10.8, alignment=2, textColor=BLACK)
+    s_doc_sub = ParagraphStyle("DocSub", parent=base["Normal"], fontName="Helvetica", fontSize=7.6, leading=9.8, alignment=2, textColor=GRAY)
     s_sec = ParagraphStyle("Sec", parent=base["Normal"], fontName="Helvetica-Bold", fontSize=9.2, leading=11.5, textColor=BLACK, spaceBefore=6, spaceAfter=3)
     s_body = ParagraphStyle("Body", parent=base["Normal"], fontName="Helvetica", fontSize=8.4, leading=11.2, textColor=DARK)
     s_cell = ParagraphStyle("Cell", parent=base["Normal"], fontName="Helvetica", fontSize=7.9, leading=10.2, textColor=DARK)
@@ -131,20 +135,22 @@ def build_monochrome_clinical_pdf(
                 ],
                 [
                     Paragraph(f"Reviewed By: {_esc(clinician_name)}", s_doc),
-                    Paragraph(f"{_esc(doc_reg_line)} • {_esc(signed_at)}", s_doc_sub),
+                    Paragraph(f"{_esc(doc_reg_line)}<br/>{_esc(signed_at)}", s_doc_sub),
                 ],
             ]
         ],
-        colWidths=[12 * mm, 102 * mm, 68 * mm],
+        colWidths=[12 * mm, 106 * mm, 64 * mm],
     )
     header_tbl.setStyle(
         TableStyle(
             [
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 0),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (1, 0), (1, 0), 6),
+                ("LEFTPADDING", (2, 0), (2, 0), 6),
                 ("TOPPADDING", (0, 0), (-1, -1), 0),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
             ]
         )
     )
@@ -328,18 +334,9 @@ def build_monochrome_clinical_pdf(
 
     # 7. Citizen Continuity QR Referral Passport + Physician Signature Block
     story.append(Spacer(1, 5 * mm))
-    qr_payload = {
-        "net": "BBMP-ConsultSync-BLR",
-        "sid": session_id or "opd",
-        "abha": patient.get("abha_id") or "pending",
-        "ward": civic.get("ward_number", "Ward 160"),
-        "from": hosp_title[:42],
-        "to": civic.get("referral_hub", "Victoria Hospital (BMCRI)")[:36],
-        "dr": clinician_name[:32],
-        "at": signed_at,
-        "orders": approved_orders[:3],
-    }
-    qr_drawing = _qr_referral_drawing(qr_payload, size_mm=23.0)
+    ref_sid = (session_id or "opd").strip()
+    qr_url = f"https://consultsync-ai-348502552067.asia-south1.run.app/api/referral/{ref_sid}"
+    qr_drawing = _qr_referral_drawing(qr_url, size_mm=28.0)
 
     sig_tbl = Table(
         [
@@ -347,8 +344,10 @@ def build_monochrome_clinical_pdf(
                 qr_drawing,
                 Paragraph(
                     "<b>ABHA / HL7 FHIR R4 Citizen Referral QR Passport</b><br/>"
-                    "Scan at receiving Bengaluru public hospital (e.g., Victoria / KC General / Bowring) to load verified "
-                    "longitudinal labs &amp; approved orders without repeating tests.<br/>"
+                    f"<b>Ward:</b> {_esc(civic.get('ward_number', 'Ward 160'))} ({_esc(civic.get('ward_name', 'Rajarajeshwari Nagar'))}) → "
+                    f"<b>Referral Hub:</b> {_esc(civic.get('referral_hub', 'Victoria Hospital (BMCRI)'))}<br/>"
+                    "Scan at receiving Bengaluru public hospital to open verified longitudinal labs &amp; approved orders "
+                    "without repeating tests.<br/>"
                     "<i>Notice: Pre-visit synthesis assists the attending physician; all clinical diagnoses and treatment "
                     "decisions are made exclusively by the signing doctor.</i>",
                     s_foot,
@@ -360,20 +359,22 @@ def build_monochrome_clinical_pdf(
                 ),
             ]
         ],
-        colWidths=[26 * mm, 96 * mm, 60 * mm],
+        colWidths=[31 * mm, 93 * mm, 58 * mm],
     )
     sig_tbl.setStyle(
         TableStyle(
             [
                 ("LINEABOVE", (0, 0), (-1, 0), 0.6, BLACK),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
                 ("LEFTPADDING", (0, 0), (-1, -1), 0),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("LEFTPADDING", (1, 0), (1, 0), 4),
+                ("RIGHTPADDING", (1, 0), (1, 0), 6),
             ]
         )
     )
-    story.append(sig_tbl)
+    story.append(KeepTogether([sig_tbl]))
 
     doc.build(story)
     return buf.getvalue()

@@ -9,6 +9,7 @@ export interface TranslationTurn {
   originalText: string;
   translatedText: string;
   latencyMs?: number;
+  audioDataUrl?: string | null;
 }
 
 interface Props {
@@ -82,6 +83,9 @@ export const LiveTranslationPanel: React.FC<Props> = ({
         setTranslatingSpeaker(msg.speaker);
       } else if (msg.type === "translation") {
         setTranslatingSpeaker(null);
+        const audioDataUrl = msg.audioBase64
+          ? `data:${msg.audioMime || "audio/wav"};base64,${msg.audioBase64}`
+          : null;
         const entry: TranslationTurn = {
           id: msg.id || `tr-${Date.now()}`,
           speaker: msg.speaker,
@@ -90,15 +94,15 @@ export const LiveTranslationPanel: React.FC<Props> = ({
           originalText: msg.originalText || "",
           translatedText: msg.translatedText || "",
           latencyMs: msg.latencyMs,
+          audioDataUrl,
         };
         setTurns((prev) => [...prev, entry]);
 
         // Auto-play translated audio directly into the listener's headset
-        if (msg.speaker !== role && msg.audioBase64 && audioPlayerRef.current) {
-          const mime = msg.audioMime || "audio/wav";
-          audioPlayerRef.current.src = `data:${mime};base64,${msg.audioBase64}`;
+        if (msg.speaker !== role && audioDataUrl && audioPlayerRef.current) {
+          audioPlayerRef.current.src = audioDataUrl;
           audioPlayerRef.current.play().catch(() => {
-            // Browser autoplay policy may require 1 initial tap on mobile
+            // If mobile Safari blocks autoplay, user can tap the Play button on the bubble
           });
         }
       } else if (msg.type === "error") {
@@ -130,8 +134,17 @@ export const LiveTranslationPanel: React.FC<Props> = ({
     }
 
     try {
+      // Unlock audio playback on mobile Safari/Chrome during this user gesture
+      if (audioPlayerRef.current) {
+        audioPlayerRef.current.muted = false;
+      }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
+      const preferredMime = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find(
+        (m) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(m)
+      );
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
       recorderRef.current = recorder;
       chunksRef.current = [];
       setRecSeconds(0);
@@ -142,7 +155,12 @@ export const LiveTranslationPanel: React.FC<Props> = ({
 
       recorder.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        const chosenMime = recorder.mimeType || preferredMime || "audio/webm";
+        const blob = new Blob(chunksRef.current, { type: chosenMime });
+        if (blob.size < 200) {
+          setErrorMsg("Recording was too short. Please hold/speak for at least 1 second.");
+          return;
+        }
         const buf = await blob.arrayBuffer();
         const bytes = new Uint8Array(buf);
         let binary = "";
@@ -153,7 +171,7 @@ export const LiveTranslationPanel: React.FC<Props> = ({
           wsRef.current.send(
             JSON.stringify({
               action: "speak",
-              mimeType: recorder.mimeType || "audio/webm",
+              mimeType: chosenMime,
               data: b64,
             })
           );
@@ -164,7 +182,7 @@ export const LiveTranslationPanel: React.FC<Props> = ({
       setRecording(true);
       timerRef.current = window.setInterval(() => setRecSeconds((s) => s + 1), 1000);
     } catch {
-      setErrorMsg("Microphone access blocked. Allow mic permission (HTTPS required on mobile).");
+      setErrorMsg("Microphone access blocked. Make sure you opened the HTTPS link and allowed mic permission.");
     }
   };
 
@@ -255,6 +273,9 @@ export const LiveTranslationPanel: React.FC<Props> = ({
                   <div className="translate-sub-text">
                     {t.speaker === "doctor" ? `Doctor (EN): ${t.originalText}` : `Sent to Doctor (EN): ${t.translatedText}`}
                   </div>
+                  {t.audioDataUrl && (
+                    <audio controls src={t.audioDataUrl} style={{ width: "100%", height: 32, marginTop: 6 }} />
+                  )}
                 </div>
               ))
             )}
@@ -372,6 +393,9 @@ export const LiveTranslationPanel: React.FC<Props> = ({
                       ? `Patient (${t.detectedLanguage}): ${t.originalText}`
                       : `Played to Patient (${t.targetLanguage}): ${t.translatedText}`}
                   </div>
+                  {t.audioDataUrl && (
+                    <audio controls src={t.audioDataUrl} style={{ width: "100%", height: 30, marginTop: 6 }} />
+                  )}
                 </div>
               ))
             )}

@@ -7,6 +7,7 @@ import { CivicGovernanceDashboard } from "./components/CivicGovernanceDashboard"
 import { ClinicianSignOffPad } from "./components/ClinicianSignOffPad";
 import { LiveTranslationPanel } from "./components/LiveTranslationPanel";
 import { MedicalHistoryCard } from "./components/MedicalHistoryCard";
+import { DetectedDocMeta, ReportOrganizerCard } from "./components/ReportOrganizerCard";
 import { DrawerTab, SourceReportDrawer } from "./components/SourceReportDrawer";
 
 interface ReceptionQueueItem {
@@ -56,6 +57,7 @@ export const App: React.FC = () => {
   const [patientLang, setPatientLang] = useState<string>("Kannada");
   const [receptionQueue, setReceptionQueue] = useState<ReceptionQueueItem[]>([]);
   const [showDoctorTranslator, setShowDoctorTranslator] = useState<boolean>(true);
+  const [detectedDocsMeta, setDetectedDocsMeta] = useState<DetectedDocMeta[]>([]);
 
   const [turns, setTurns] = useState<AgentTurn[]>([]);
   const [inputText, setInputText] = useState("");
@@ -138,6 +140,11 @@ export const App: React.FC = () => {
     setPdfs(ws.pdfs || []);
     if (ws.patient) setPatient(ws.patient);
     if (ws.civicContext) setCivicContext(ws.civicContext);
+    if (Array.isArray(ws.snapshot?.documentsMeta)) {
+      setDetectedDocsMeta(ws.snapshot.documentsMeta);
+    } else {
+      setDetectedDocsMeta([]);
+    }
     setAudioUrl(ws.hasAudio ? `${ws.audioUrl}?t=${Date.now()}` : null);
   };
 
@@ -378,6 +385,9 @@ export const App: React.FC = () => {
           if (ev.snapshot.patient) setPatient(ev.snapshot.patient);
           if (ev.snapshot.fhirBundle) setFhirBundle(ev.snapshot.fhirBundle);
           if (ev.snapshot.pdfBaseUrl) setPdfBaseUrl(ev.snapshot.pdfBaseUrl);
+          if (Array.isArray(ev.snapshot.documentsMeta)) {
+            setDetectedDocsMeta(ev.snapshot.documentsMeta);
+          }
         }
         break;
 
@@ -572,6 +582,18 @@ export const App: React.FC = () => {
             </button>
           </div>
 
+          {activeView === "opd" && (
+            <button
+              type="button"
+              className="ghost-btn"
+              onClick={() => setShowDoctorTranslator((s) => !s)}
+              title="Toggle Live Headset Translation Sidebar"
+            >
+              <Headphones size={14} style={{ verticalAlign: "text-bottom", marginRight: 4 }} />
+              {showDoctorTranslator ? "Hide Headset" : "Headset"}
+            </button>
+          )}
+
           {pdfs.length > 0 && (
             <button
               type="button"
@@ -630,45 +652,86 @@ export const App: React.FC = () => {
             onSelectFacility={(fid) => {
               handleSelectFacility(fid);
             }}
+            onOpenClinicIntake={(fid) => {
+              handleSelectFacility(fid);
+              setActiveView("reception");
+            }}
           />
         </div>
       ) : (
       <div className="main-layout">
         <main className="conversation-col">
-          {/* Live Two-Way Headset Translation Dock in Doctor OPD View */}
-          {activeView === "opd" && sessionId && (
-            <div style={{ padding: "12px 24px 0" }}>
-              {showDoctorTranslator ? (
-                <LiveTranslationPanel
-                  sessionId={sessionId}
-                  role="doctor"
-                  initialLanguage={patientLang}
-                  patientName={patient.name}
-                  facilityName={civicContext?.facility_name}
-                />
-              ) : (
-                <button
-                  type="button"
-                  className="tonal-btn"
-                  onClick={() => setShowDoctorTranslator(true)}
-                >
-                  <Headphones size={15} style={{ verticalAlign: "text-bottom", marginRight: 6 }} />
-                  Open Live Two-Way Headset Translation &amp; Patient QR
-                </button>
-              )}
-            </div>
-          )}
-
           <div className="chat-scroll" ref={chatScrollRef}>
-            {(activeView === "reception" || turns.length === 0) && (
+            {activeView === "opd" && detectedDocsMeta.length > 0 && (
+              <div style={{ maxWidth: 920, margin: "0 auto 14px" }}>
+                <ReportOrganizerCard
+                  documents={detectedDocsMeta}
+                  onOpenPdfPage={openPdfPage}
+                />
+              </div>
+            )}
+
+            {/* Doctor OPD empty state when no patient is selected yet */}
+            {activeView === "opd" && turns.length === 0 && (
+              <div className="hero-greeting" style={{ paddingTop: 24 }}>
+                <div className="civic-hero-badge">
+                  Doctor OPD Cockpit • {civicContext?.facility_name || "BBMP Namma Clinic OPD"}
+                </div>
+                <h2 style={{ margin: "6px 0 6px", fontSize: 24, color: "#1f1f1f" }}>
+                  Doctor Clinical Review Workspace
+                </h2>
+                <p className="hello-sub" style={{ marginBottom: 16 }}>
+                  Reports, chronological medical history, safety alerts, clinical suggestions,
+                  follow-up orders, and treatment plans sent from Reception appear here.
+                </p>
+
+                {receptionQueue.length > 0 ? (
+                  <div className="reception-queue-card" style={{ marginTop: 8 }}>
+                    <div className="reception-queue-title">
+                      <strong>Patients Waiting from Reception ({receptionQueue.length})</strong>
+                      <span>Select a patient to view full reports, suggestions &amp; treatment plan</span>
+                    </div>
+                    <div className="reception-queue-list">
+                      {receptionQueue.map((q) => (
+                        <button
+                          key={q.sessionId}
+                          type="button"
+                          className="reception-queue-item"
+                          onClick={() => openQueuedSessionInDoctor(q.sessionId)}
+                        >
+                          <div>
+                            <strong>
+                              {q.patientName}
+                              {q.age ? `, ${q.age}${q.sex ? q.sex.charAt(0) : ""}` : ""}
+                            </strong>
+                            <span className="queue-sub">
+                              {q.wardNumber} • {q.docCount} report(s) • {q.status}
+                            </span>
+                          </div>
+                          <span className="queue-open-pill">Review Patient →</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="google-blue-btn"
+                    onClick={() => setActiveView("reception")}
+                  >
+                    Go to Reception Desk to Upload Patient Reports →
+                  </button>
+                )}
+              </div>
+            )}
+
+            {activeView === "reception" && (
               <div className="hero-greeting">
                 <div className="civic-hero-badge">
                   Reception Intake • {civicContext?.facility_name || "BBMP Namma Clinic OPD"} →{" "}
                   {civicContext?.referral_hub || "Victoria Hospital (BMCRI)"}
                 </div>
-                <h1 className="hello-gradient">
-                  {activeView === "reception" ? "Reception Desk Intake" : "Doctor OPD Console"}
-                </h1>
+                <h1 className="hello-gradient">Reception Desk Intake</h1>
                 <p className="hello-sub">
                   Upload the patient's real diagnostic lab PDFs, prescriptions, or scan reports to
                   compile a clean chronological medical history for the doctor and pair headsets via QR.
@@ -870,9 +933,12 @@ export const App: React.FC = () => {
             {/* Streamed Conversation Turns */}
             {turns.map((turn) => (
               <React.Fragment key={turn.runId}>
-                <div className="msg-user-row">
-                  <div className="msg-user-bubble">{turn.userPrompt}</div>
-                </div>
+                {!turn.userPrompt.startsWith("Compile a structured 30-second brief") &&
+                  !turn.userPrompt.startsWith("Loaded patient chart from Reception") && (
+                    <div className="msg-user-row">
+                      <div className="msg-user-bubble">{turn.userPrompt}</div>
+                    </div>
+                  )}
 
                 <div className="msg-agent-block">
                   <div className="agent-header-line">
@@ -981,6 +1047,19 @@ export const App: React.FC = () => {
             </div>
           </footer>
         </main>
+
+        {/* Dedicated Right-Side Live Two-Way Headset Translation & QR Sidebar in Doctor OPD */}
+        {activeView === "opd" && sessionId && showDoctorTranslator && !drawerOpen && (
+          <aside className="doctor-translate-sidebar">
+            <LiveTranslationPanel
+              sessionId={sessionId}
+              role="doctor"
+              initialLanguage={patientLang}
+              patientName={patient.name}
+              facilityName={civicContext?.facility_name}
+            />
+          </aside>
+        )}
 
         {/* Slide-Over Original PDF & EHR Drawer */}
         <SourceReportDrawer

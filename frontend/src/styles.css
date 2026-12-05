@@ -1912,3 +1912,290 @@ h1, h2, h3, .app-title, .hello-gradient {
   font-weight: 700;
   color: #1a73e8;
 }
+
+
+/* --- Structured Report Organizer & Interactive BBMP Governance --- */
+.organizer-card {
+  margin-bottom: 14px;
+}
+
+.organizer-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.org-filter-pill {
+  border: 1px solid #d0d7de;
+  background: #ffffff;
+  color: #3c4043;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.org-filter-pill.active {
+  background: #e8f0fe;
+  border-color: #1a73e8;
+  color: #174ea6;
+}
+
+.organizer-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.organizer-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid #e0e3eb;
+  border-radius: 12px;
+  background: #f8fafd;
+  flex-wrap: wrap;
+}
+
+.organizer-date-col {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 112px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #3c4043;
+}
+
+.organizer-main-col {
+  flex: 1;
+  min-width: 220px;
+}
+
+.organizer-top-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 3px;
+}
+
+.organizer-type-tag {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.organizer-doc-title {
+  font-size: 13px;
+  color: #1f1f1f;
+}
+
+.organizer-sub-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: #5f6368;
+}
+
+.civic-table-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.civic-filter-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.civic-search-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #f8fafd;
+  border: 1px solid #d0d7de;
+  border-radius: 999px;
+  padding: 5px 12px;
+}
+
+.civic-search-box input {
+  border: none;
+  background: transparent;
+  outline: none;
+  font-size: 12.5px;
+  width: 200px;
+}
+
+.civic-zone-pills {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.civic-dispatched-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #137333;
+  background: #e6f4ea;
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+
+.civic-drilldown-card {
+  margin-top: 16px;
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid #d2e3fc;
+  background: #f8fafd;
+}
+
+.civic-drilldown-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.civic-bars-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.civic-bar-item {
+  background: #ffffff;
+  border: 1px solid #e0e3eb;
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.civic-bar-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: #3c4043;
+  margin-bottom: 6px;
+}
+
+.civic-bar-track {
+  height: 8px;
+  background: #eef1f5;
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.civic-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+
+/* --- Clean 2-Column Doctor OPD Cockpit + Compact Single-Line Appbar --- */
+.appbar {
+  flex-wrap: nowrap;
+  gap: 10px;
+}
+
+.appbar-left,
+.appbar-right {
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+
+.app-title,
+.patient-pill,
+.view-toggle-btn,
+.ghost-btn,
+.tonal-btn {
+  white-space: nowrap;
+}
+
+.doctor-translate-sidebar {
+  width: 360px;
+  flex-shrink: 0;
+  border-left: 1px solid #e0e3eb;
+  background: #f8fafd;
+  padding: 14px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.doctor-translate-sidebar .doctor-translate-dock {
+  box-shadow: none;
+  border: 1px solid #d2e3fc;
+  margin-bottom: 0;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+}
+
+.doctor-translate-sidebar .dock-header {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.doctor-translate-sidebar .dock-controls {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.doctor-translate-sidebar .dock-controls .presence-pill,
+.doctor-translate-sidebar .dock-controls .google-blue-btn {
+  grid-column: 1 / -1;
+  justify-content: center;
+}
+
+.doctor-translate-sidebar .dock-body {
+  flex-direction: column;
+  flex: 1;
+}
+
+.doctor-translate-sidebar .dock-qr-box {
+  width: 100%;
+  flex-direction: row;
+  text-align: left;
+  gap: 12px;
+  padding: 10px 12px;
+}
+
+.doctor-translate-sidebar .dock-qr-box img {
+  width: 96px;
+  height: 96px;
+  flex-shrink: 0;
+}
+
+.doctor-translate-sidebar .dock-qr-caption {
+  margin-top: 0;
+}
+
+.doctor-translate-sidebar .translate-feed.doctor-feed {
+  max-height: none;
+  flex: 1;
+}
+
+@media (max-width: 1024px) {
+  .doctor-translate-sidebar {
+    display: none;
+  }
+}
